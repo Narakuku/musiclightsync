@@ -1,4 +1,4 @@
-"""Music Light Sync: drive ZHA color bulbs from Music Assistant's music analysis.
+"""Music Light Sync: drive ZHA or Zigbee2MQTT color bulbs from Music Assistant's music analysis.
 
 One config entry per room. Rooms share the house's Zigbee budget, can share
 one show when they play together, and each joins the "<speaker> - Light sync"
@@ -15,7 +15,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
@@ -56,6 +56,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: LightSyncConfigEntry) ->
         raise ConfigEntryNotReady(str(err)) from err
     except BulbResolveError as err:
         raise ConfigEntryError(str(err)) from err
+    try:
+        await controller.async_start_stack()
+    except HomeAssistantError as err:  # MQTT not connected yet
+        raise ConfigEntryNotReady(str(err)) from err
     if CONF_LAYOUT_SOURCE not in entry.options:
         # First setup after the upgrade: the floor plan when every bulb is pinned.
         controller.layout_source = LAYOUT_FLOOR_PLAN if controller.floor_positions is not None else LAYOUT_MANUAL

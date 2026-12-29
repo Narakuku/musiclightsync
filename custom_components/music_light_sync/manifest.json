@@ -3,6 +3,7 @@
   "name": "Music Light Sync",
   "after_dependencies": [
     "zha",
+    "mqtt",
     "group",
     "music_assistant",
     "media_player",
@@ -20,5 +21,5 @@
   "requirements": [
     "aiosendspin==10.2.0"
   ],
-  "version": "0.3.5"
+  "version": "0.4.0"
 }

@@ -20,7 +20,15 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: LightSy
     return {
         "data": async_redact_data(dict(entry.data), {CONF_IDENTITY}),
         "options": dict(entry.options),
-        "bulbs": [{"entity_id": b.entity_id, "ieee": b.ieee, "endpoint": b.endpoint} for b in controller.bulbs],
+        "bulbs": [
+            {
+                "entity_id": b.entity_id,
+                "stack": b.stack,
+                "ieee": b.ieee,
+                "endpoint": b.endpoint_name or b.endpoint,
+            }
+            for b in controller.bulbs
+        ],
         "armed": controller.armed,
         "status": controller.status.value,
         "session": controller.session.value if controller.session else None,

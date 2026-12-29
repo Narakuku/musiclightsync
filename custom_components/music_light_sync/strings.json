@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Add a room",
-        "description": "Pick the room. Its ZHA color lights and its name are filled in on the next step.",
+        "description": "Pick the room. Its Zigbee color lights (ZHA or Zigbee2MQTT) and its name are filled in on the next step.",
         "data": {
           "area": "Room",
           "host": "Music Assistant host",
@@ -20,20 +20,20 @@
         "description": "Each room gets its own player in Music Assistant, named like this entry, and its own light show. It is connected and shown in Music Assistant automatically. To light the room, group its player with a speaker in Music Assistant (e.g. Living Room + Music Sync - Kitchen).",
         "data": {
           "name": "Name",
-          "lights": "ZHA color lights"
+          "lights": "Zigbee color lights"
         },
         "data_description": {
           "name": "The entry, and the room's player in Music Assistant.",
-          "lights": "Pre-selected: the ZHA color lights in this room. A light group helper is expanded in its member order. The bulb layout option can name bulbs by entity id, so order doesn't matter there."
+          "lights": "Pre-selected: the ZHA and Zigbee2MQTT color lights in this room. All of a room's lights must be on ZHA, or all on the same Zigbee2MQTT. A light group helper is expanded in its member order. The bulb layout option can name bulbs by entity id, so order doesn't matter there."
         }
       },
       "reconfigure": {
         "title": "Change room",
-        "description": "Change the room, its name or its lights. The room keeps its Music Assistant player. Changing the lights clears the bulb layout and ZHA group options.",
+        "description": "Change the room, its name or its lights. The room keeps its Music Assistant player. Changing the lights clears the bulb layout and Zigbee group options.",
         "data": {
           "area": "Room",
           "name": "Name",
-          "lights": "ZHA color lights"
+          "lights": "Zigbee color lights"
         },
         "data_description": {
           "area": "The Home Assistant area this room's lights are in. The room's device is placed there.",
@@ -43,13 +43,14 @@
       },
       "unsupported": {
         "title": "Untested bulbs",
-        "description": "These bulbs are not models Music Light Sync is built and tested for:\n{bulbs}\n\nThey are ZHA lights, so they will work, but colors may not match the other bulbs and transitions may look different. Tested models: {supported}.\n\nSubmit to continue anyway."
+        "description": "These bulbs are not models Music Light Sync is built and tested for:\n{bulbs}\n\nThey are Zigbee lights, so they will work, but colors may not match the other bulbs and transitions may look different. Tested models: {supported}.\n\nSubmit to continue anyway."
       }
     },
     "error": {
       "cannot_connect": "Could not reach the Sendspin server at that host and port.",
-      "not_zha": "Every selected light (and every member of a selected group) must be a ZHA light.",
-      "no_lights": "Select the room's lights (no ZHA color lights are in that area).",
+      "not_zha": "Every selected light (and every member of a selected group) must be a ZHA or Zigbee2MQTT light. Select a Zigbee2MQTT group's bulbs rather than the group's light.",
+      "mixed_stacks": "A room's lights must all be on ZHA, or all on the same Zigbee2MQTT instance.",
+      "no_lights": "Select the room's lights (no ZHA or Zigbee2MQTT color lights are in that area).",
       "area_taken": "That room already has a Music Light Sync entry."
     },
     "abort": {
@@ -62,7 +63,7 @@
       "init": {
         "title": "Light show options",
         "data": {
-          "zha_group_id": "ZHA group for unison color changes",
+          "zha_group_id": "Zigbee group for unison color changes",
           "rate_max": "Zigbee frame budget",
           "group_min_interval": "Minimum spacing between group commands",
           "min_brightness": "Minimum brightness",
@@ -77,8 +78,8 @@
           "layout": "Bulb layout (manual)"
         },
         "data_description": {
-          "zha_group_id": "Optional, recommended. A ZHA group containing exactly these bulbs. Whole-room changes (the drop's white flash) then take one multicast frame, which keeps drops on time.",
-          "rate_max": "Frames per second for the whole house, shared by every room that is playing (the lowest value set in any room applies). 20 trades a little Zigbee responsiveness for livelier lights; the governor backs off automatically if the mesh gets congested.",
+          "zha_group_id": "Optional, recommended. A ZHA group (or, for Zigbee2MQTT bulbs, a Zigbee2MQTT group) containing exactly these bulbs. Whole-room changes (the drop's white flash) then take one multicast frame, which keeps drops on time.",
+          "rate_max": "Frames per second for each Zigbee network (ZHA, or one Zigbee2MQTT), shared by every room on it that is playing (the lowest value set in any of those rooms applies). 20 trades a little Zigbee responsiveness for livelier lights; the governor backs off automatically if the mesh gets congested.",
           "group_min_interval": "Multicast frames use the coordinator's small broadcast table. Keep this at 2 s or more.",
           "pause_entities": "Other automations, switches or input booleans to turn off during a show and back on afterwards, if they were on. The room's Adaptive Lighting switches are handled by the option above.",
           "end_delay": "Pausing, skipping and short gaps between tracks do not restore the lights unless the silence lasts longer than this.",
@@ -91,8 +92,8 @@
       }
     },
     "error": {
-      "group_members": "That ZHA group must contain exactly the configured bulbs, no more and no fewer. Extra members would be left in show colors.",
-      "group_missing": "That ZHA group no longer exists.",
+      "group_members": "That Zigbee group must contain exactly the configured bulbs, no more and no fewer. Extra members would be left in show colors.",
+      "group_missing": "That Zigbee group no longer exists.",
       "layout_invalid": "Enter one 'x, y' line (0-100) for every bulb; a line may start with the bulb's entity id or number.",
       "not_pinned": "Not every bulb is pinned on the floor plan yet: {unpinned}. Pin them there, or use Manual."
     }

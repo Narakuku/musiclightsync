@@ -35,6 +35,7 @@ from .const import (
     CONF_PORT,
     CONF_RATE_MAX,
     CONF_SHOW_MODE,
+    CONF_Z2M_BASE_TOPIC,
     CONF_ZHA_GROUP_ID,
     DEFAULT_AMBIENT_PERIOD,
     DEFAULT_END_DELAY,
@@ -45,6 +46,7 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_RATE_MAX,
     DEFAULT_SHOW_MODE,
+    DEFAULT_Z2M_BASE_TOPIC,
     DOMAIN,
     LAYOUT_FLOOR_PLAN,
     LAYOUT_MANUAL,
@@ -52,12 +54,18 @@ from .const import (
 )
 from .floorplan import async_load_pins, room_positions
 from .sendspin_link import client_id_for, new_identity_hex
+from .z2m import async_find_base_topics, async_retained, group_mismatch, group_options
 from .zigbee import (
     COLOR_HS,
     COLOR_XY,
+    STACK_Z2M,
     SUPPORTED_MODELS,
+    Bulb,
     BulbResolveError,
+    MixedZigbeeStacks,
     expand_lights,
+    is_bulb_entry,
+    is_z2m_light,
     resolve_bulbs,
     unsupported_models,
 )
@@ -91,7 +99,7 @@ def _area_name(hass: HomeAssistant, area_id: str | None) -> str:
 
 
 def _lights_in_area(hass: HomeAssistant, area_id: str) -> list[str]:
-    """ZHA color lights in an area, as a starting point for the room."""
+    """ZHA and Zigbee2MQTT color lights in an area, as a starting point for the room."""
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
     found = []
@@ -101,13 +109,26 @@ def _lights_in_area(hass: HomeAssistant, area_id: str) -> list[str]:
         for e in er.async_entries_for_device(entities, device.id)
         if e.area_id is None
     ]:
-        if entry.domain != "light" or entry.platform != "zha" or entry.disabled_by:
+        if entry.domain != "light" or not is_bulb_entry(entry) or entry.disabled_by:
             continue
         state = hass.states.get(entry.entity_id)
         modes = (state.attributes.get("supported_color_modes") or []) if state else []
         if {"xy", "hs", "rgb"} & set(modes):
             found.append(entry.entity_id)
     return sorted(dict.fromkeys(found))
+
+
+async def _base_topics(hass: HomeAssistant, light_ids: list[str], known: str | None = None) -> list[str]:
+    """Zigbee2MQTT instances the lights may be on (only looked up when a Zigbee2MQTT light is selected)."""
+    try:
+        lights = expand_lights(hass, light_ids)
+    except BulbResolveError:
+        lights = []
+    registry = er.async_get(hass)
+    if not any(is_z2m_light(registry.async_get(e)) for e in lights):
+        return [known or DEFAULT_Z2M_BASE_TOPIC]
+    found = await async_find_base_topics(hass)
+    return list(dict.fromkeys([*found, *([known] if known else []), DEFAULT_Z2M_BASE_TOPIC]))
 
 
 async def async_layout_source(hass: HomeAssistant, light_ids: list[str]) -> str:
@@ -160,21 +181,30 @@ class MusicLightSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             for e in self._async_current_entries(include_ignore=False)
         )
 
-    def _check_room(self, area: str, user_input: dict[str, Any], errors: dict[str, str]) -> dict[str, Any] | None:
-        """Validate the room's name and bulbs."""
+    async def _check_room(
+        self, area: str, user_input: dict[str, Any], errors: dict[str, str], known_base: str | None = None
+    ) -> dict[str, Any] | None:
+        """Validate the room's name and bulbs (all on ZHA, or all on one Zigbee2MQTT)."""
         lights = list(user_input.get(CONF_LIGHTS) or [])
         name = (user_input.get(CONF_NAME) or "").strip() or default_room_name(_area_name(self.hass, area))
         if not lights:
             errors[CONF_LIGHTS] = "no_lights"
             return None
         try:
-            bulbs = resolve_bulbs(self.hass, lights)
+            bulbs = resolve_bulbs(self.hass, lights, base_topics=await _base_topics(self.hass, lights, known_base))
+        except MixedZigbeeStacks as err:
+            _LOGGER.info("Light validation failed: %s", err)
+            errors[CONF_LIGHTS] = "mixed_stacks"
+            return None
         except BulbResolveError as err:
             _LOGGER.info("Light validation failed: %s", err)
             errors[CONF_LIGHTS] = "not_zha"
             return None
         self._warned = unsupported_models(bulbs)
-        return {CONF_AREA: area, CONF_NAME: name, CONF_LIGHTS: lights}
+        room = {CONF_AREA: area, CONF_NAME: name, CONF_LIGHTS: lights}
+        if bulbs[0].stack == STACK_Z2M:
+            room[CONF_Z2M_BASE_TOPIC] = bulbs[0].base_topic
+        return room
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Step 1: the room (area), plus the Music Assistant server for the first room."""
@@ -209,7 +239,7 @@ class MusicLightSyncConfigFlow(ConfigFlow, domain=DOMAIN):
         area = self._room[CONF_AREA]
         errors: dict[str, str] = {}
         if user_input is not None:
-            room = self._check_room(area, user_input, errors)
+            room = await self._check_room(area, user_input, errors)
             if room is not None:
                 self._room.update(room)
                 if self._warned:
@@ -264,7 +294,9 @@ class MusicLightSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             area = user_input[CONF_AREA]
             if self._area_taken(area, entry.entry_id):
                 errors[CONF_AREA] = "area_taken"
-            elif (room := self._check_room(area, user_input, errors)) is not None:
+            elif (
+                room := await self._check_room(area, user_input, errors, entry.data.get(CONF_Z2M_BASE_TOPIC))
+            ) is not None:
                 self._room = room
                 self._layout_source = await async_layout_source(self.hass, room[CONF_LIGHTS])
                 if self._warned:
@@ -295,6 +327,34 @@ class MusicLightSyncConfigFlow(ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Options."""
         return MusicLightSyncOptionsFlow()
+
+
+def _room_bulbs(hass: HomeAssistant, entry: ConfigEntry) -> list[Bulb]:
+    try:
+        return resolve_bulbs(hass, list(entry.data[CONF_LIGHTS]), base_topics=[_base_topic(entry)])
+    except BulbResolveError:
+        return []
+
+
+def _base_topic(entry: ConfigEntry) -> str:
+    return entry.data.get(CONF_Z2M_BASE_TOPIC) or DEFAULT_Z2M_BASE_TOPIC
+
+
+async def _z2m_groups_payload(hass: HomeAssistant, base_topic: str) -> Any:
+    """Zigbee2MQTT's group list: from the room's running link, else its retained topic."""
+    from .hub import DATA_HUB  # noqa: PLC0415
+
+    hub = hass.data.get(DATA_HUB)
+    bridge = hub.z2m.get(base_topic) if hub is not None else None
+    if bridge is not None and bridge.groups:
+        return list(bridge.groups.values())
+    return await async_retained(hass, f"{base_topic}/bridge/groups")
+
+
+def _z2m_groups(groups: Any) -> list[selector.SelectOptionDict]:
+    options = [selector.SelectOptionDict(value=NO_GROUP, label="None (unicast only)")]
+    options += [selector.SelectOptionDict(value=str(gid), label=label) for gid, label in group_options(groups)]
+    return options
 
 
 def _zha_groups(hass: HomeAssistant) -> list[selector.SelectOptionDict]:
@@ -362,6 +422,9 @@ class MusicLightSyncOptionsFlow(OptionsFlow):
         """Single options page."""
         errors: dict[str, str] = {}
         placeholders: dict[str, str] = {"unpinned": ""}
+        bulbs = _room_bulbs(self.hass, self.config_entry)
+        z2m = bool(bulbs) and bulbs[0].stack == STACK_Z2M
+        z2m_groups = await _z2m_groups_payload(self.hass, _base_topic(self.config_entry)) if z2m else None
         if user_input is not None:
             data = dict(user_input)
             group = data.pop(CONF_ZHA_GROUP_ID, NO_GROUP)
@@ -376,7 +439,11 @@ class MusicLightSyncOptionsFlow(OptionsFlow):
             elif layout_error:
                 errors[CONF_LAYOUT] = layout_error
             elif data[CONF_ZHA_GROUP_ID] is not None and (
-                problem := _group_mismatch(self.hass, data[CONF_ZHA_GROUP_ID], self.config_entry.data[CONF_LIGHTS])
+                problem := (
+                    group_mismatch(z2m_groups, data[CONF_ZHA_GROUP_ID], bulbs)
+                    if z2m
+                    else _group_mismatch(self.hass, data[CONF_ZHA_GROUP_ID], self.config_entry.data[CONF_LIGHTS])
+                )
             ):
                 errors[CONF_ZHA_GROUP_ID] = f"group_{problem}"
             else:
@@ -386,7 +453,10 @@ class MusicLightSyncOptionsFlow(OptionsFlow):
         group = opts.get(CONF_ZHA_GROUP_ID)
         fields: dict[Any, Any] = {
             vol.Required(CONF_ZHA_GROUP_ID, default=NO_GROUP if group is None else str(group)): selector.SelectSelector(
-                selector.SelectSelectorConfig(options=_zha_groups(self.hass), mode=selector.SelectSelectorMode.DROPDOWN)
+                selector.SelectSelectorConfig(
+                    options=_z2m_groups(z2m_groups) if z2m else _zha_groups(self.hass),
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
             ),
             vol.Required(CONF_RATE_MAX, default=opts.get(CONF_RATE_MAX, DEFAULT_RATE_MAX)): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=2, max=40, step=0.5, unit_of_measurement="frames/s")

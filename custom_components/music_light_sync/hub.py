@@ -1,7 +1,9 @@
 """House-wide state shared by every room (config entry).
 
-* ``airtime``: one Zigbee budget for the whole house. All rooms talk through
-  the same coordinator, so two rooms playing share 20 frames/s, not 40.
+* ``airtime``: one Zigbee budget per network. Rooms on the same coordinator
+  (ZHA, or one Zigbee2MQTT instance) share it, so two rooms playing share
+  20 frames/s, not 40. ``airtime`` is ZHA's; ``airtime_for`` gives any network's.
+* ``z2m``: one link per Zigbee2MQTT instance (base topic), shared by its rooms.
 * ``directors``: the shared show for rooms that match each other while they
   play in the same Music Assistant group (keyed by Sendspin group id).
 * ``groups``: housekeeping for the rooms' players in Music Assistant (shown
@@ -34,6 +36,7 @@ from .const import (
 from .floorplan import FLOORPLAN_DASHBOARD, Pin, async_load_pins, device_ids, room_positions
 from .governor import Airtime
 from .ma_groups import ClientApi, MusicAssistantApi, Room, RoomPlayers
+from .z2m import Z2mBridge
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -49,7 +52,9 @@ class Hub:
     """Shared by all rooms."""
 
     hass: HomeAssistant
-    airtime: Airtime
+    airtime: Airtime  # ZHA's
+    airtimes: dict[str, Airtime] = field(default_factory=dict)  # other networks
+    z2m: dict[str, Z2mBridge] = field(default_factory=dict)  # base topic -> link
     groups: RoomPlayers | None = None
     directors: dict[str, tuple[Director, set[int]]] = field(default_factory=dict)
     rooms: dict[str, Any] = field(default_factory=dict)  # entry_id -> controller
@@ -161,6 +166,9 @@ class Hub:
     async def async_remove_room(self, controller: Any) -> bool:
         """Forget a room; True when it was the last one."""
         self.rooms.pop(controller.entry.entry_id, None)
+        in_use = {c.base_topic for c in self.rooms.values() if getattr(c, "network", "zha") != "zha"}
+        for base in [b for b in self.z2m if b not in in_use]:
+            self.z2m.pop(base).stop()
         if self.rooms:
             self.update_budget()
             if self.groups:
@@ -175,15 +183,36 @@ class Hub:
         self._pins_loaded = False
         return True
 
+    def airtime_for(self, network: str) -> Airtime:
+        """The budget of one Zigbee network ("zha", or "zigbee2mqtt:<base topic>")."""
+        if network == "zha":
+            return self.airtime
+        if (airtime := self.airtimes.get(network)) is None:
+            airtime = self.airtimes[network] = Airtime(rate_max=DEFAULT_RATE_MAX)
+        return airtime
+
+    def z2m_bridge(self, base_topic: str) -> Z2mBridge:
+        """The link to a Zigbee2MQTT instance (started by ``async_start_z2m``)."""
+        if (bridge := self.z2m.get(base_topic)) is None:
+            bridge = self.z2m[base_topic] = Z2mBridge(self.hass, base_topic)
+        return bridge
+
+    async def async_start_z2m(self, base_topic: str) -> Z2mBridge:
+        bridge = self.z2m_bridge(base_topic)
+        await bridge.async_start()
+        return bridge
+
     def update_budget(self) -> None:
-        """The lowest frame budget set in any room caps the whole house."""
-        opts = [{**c.entry.data, **c.entry.options} for c in self.rooms.values()]
-        if not opts:
-            return
-        self.airtime.set_rate_max(min(float(o.get(CONF_RATE_MAX, DEFAULT_RATE_MAX)) for o in opts))
-        self.airtime.group_min_interval_s = max(
-            float(o.get(CONF_GROUP_MIN_INTERVAL, DEFAULT_GROUP_MIN_INTERVAL)) for o in opts
-        )
+        """Per network, the lowest frame budget set in any of its rooms caps them all."""
+        by_network: dict[str, list[dict[str, Any]]] = {}
+        for c in self.rooms.values():
+            by_network.setdefault(getattr(c, "network", "zha"), []).append({**c.entry.data, **c.entry.options})
+        for network, opts in by_network.items():
+            airtime = self.airtime_for(network)
+            airtime.set_rate_max(min(float(o.get(CONF_RATE_MAX, DEFAULT_RATE_MAX)) for o in opts))
+            airtime.group_min_interval_s = max(
+                float(o.get(CONF_GROUP_MIN_INTERVAL, DEFAULT_GROUP_MIN_INTERVAL)) for o in opts
+            )
 
     def ma_rooms(self) -> list[Room]:
         return [Room(c.link.client_id) for c in self.rooms.values() if c.link.client_id]

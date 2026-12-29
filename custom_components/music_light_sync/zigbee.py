@@ -1,9 +1,12 @@
-"""Send single ZCL frames to ZHA bulbs (unicast) or a ZHA group (multicast).
+"""Bulbs on either Zigbee stack, and ZCL frames to ZHA bulbs (unicast) or a ZHA group (multicast).
 
-Commands go straight to the zigpy cluster objects that ZHA already owns. That
-skips the Home Assistant service layer, so the event bus and recorder don't
-see a ``call_service`` event for every frame. If ZHA's internals ever move,
-it falls back to the public ``zha.issue_zigbee_*_command`` services.
+A room's bulbs are ZHA lights or Zigbee2MQTT lights (never a mix); this module
+resolves both, and ``z2m.py`` sends the Zigbee2MQTT frames.
+
+ZHA commands go straight to the zigpy cluster objects that ZHA already owns.
+That skips the Home Assistant service layer, so the event bus and recorder
+don't see a ``call_service`` event for every frame. If ZHA's internals ever
+move, it falls back to the public ``zha.issue_zigbee_*_command`` services.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ import colorsys
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -23,7 +26,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import color as color_util
 
-from .const import HUE_GAMUT_C
+from .const import DEFAULT_Z2M_BASE_TOPIC, HUE_GAMUT_C
 from .engine import GROUP, Command
 
 if TYPE_CHECKING:
@@ -48,6 +51,9 @@ READ_TIMEOUT_S = 1.5
 COLOR_XY = "xy"
 COLOR_HS = "hs"
 
+STACK_ZHA = "zha"
+STACK_Z2M = "zigbee2mqtt"
+
 # Bulbs this integration is built and tested for (Home Assistant model names).
 # Anything else is allowed after a warning, as long as it is a ZHA light.
 SUPPORTED_MODELS: dict[str, str] = {
@@ -60,6 +66,10 @@ THIRD_REALITY = "third reality"
 SEND_TIMEOUT_S = 3.0
 
 _ZHA_UNIQUE_ID = re.compile(r"^(?P<ieee>[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7})-(?P<ep>\d+)")
+# Zigbee2MQTT's Home Assistant discovery: "<ieee>_light[_<endpoint>]_<base topic>" for a device's
+# light, "<group id>_light_<base topic>" for a group's.
+_Z2M_UNIQUE_ID = re.compile(r"^(?P<ieee>0x[0-9a-fA-F]{16})_light(?P<rest>_.+)$")
+_Z2M_GROUP_UNIQUE_ID = re.compile(r"^(?P<gid>\d+)_light_(?P<base>.+)$")
 _GAMUT = color_util.GamutType(
     color_util.XYPoint(*HUE_GAMUT_C[0]),
     color_util.XYPoint(*HUE_GAMUT_C[1]),
@@ -68,7 +78,11 @@ _GAMUT = color_util.GamutType(
 
 
 class BulbResolveError(HomeAssistantError):
-    """A configured light is not a ZHA light."""
+    """A configured light is not a ZHA or Zigbee2MQTT light."""
+
+
+class MixedZigbeeStacks(BulbResolveError):
+    """A room's lights are on different Zigbee networks (ZHA and Zigbee2MQTT, or two Zigbee2MQTT instances)."""
 
 
 class BulbsNotReady(BulbResolveError):
@@ -77,7 +91,12 @@ class BulbsNotReady(BulbResolveError):
 
 @dataclass(frozen=True, slots=True)
 class Bulb:
-    """A ZHA light endpoint."""
+    """A light endpoint on ZHA or Zigbee2MQTT.
+
+    ZHA: ``ieee`` like "00:17:88:..", ``endpoint`` its number. Zigbee2MQTT:
+    ``ieee`` like "0x0017..", ``endpoint_name`` the endpoint in its topic (None
+    for the device's default light) and ``base_topic`` the instance.
+    """
 
     entity_id: str
     ieee: str
@@ -85,6 +104,14 @@ class Bulb:
     model: str | None = None
     manufacturer: str | None = None
     color_format: str = COLOR_XY
+    stack: str = STACK_ZHA
+    endpoint_name: str | None = None
+    base_topic: str | None = None
+
+    @property
+    def network(self) -> str:
+        """The Zigbee network (coordinator) the bulb is on."""
+        return STACK_ZHA if self.stack == STACK_ZHA else f"{STACK_Z2M}:{self.base_topic}"
 
     @property
     def is_hue(self) -> bool:
@@ -113,6 +140,16 @@ def default_color_format(bulb: Bulb, room_format: str) -> str:
     return COLOR_HS if bulb.is_third_reality else COLOR_XY
 
 
+def is_z2m_light(entry: er.RegistryEntry | None) -> bool:
+    """A Zigbee2MQTT device's light (not a group's, not another MQTT light)."""
+    return entry is not None and entry.platform == "mqtt" and _Z2M_UNIQUE_ID.match(entry.unique_id) is not None
+
+
+def is_bulb_entry(entry: er.RegistryEntry | None) -> bool:
+    """A single Zigbee light this integration can drive: ZHA or Zigbee2MQTT."""
+    return entry is not None and (entry.platform == "zha" or is_z2m_light(entry))
+
+
 def expand_lights(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
     """Expand light groups (helpers) into their member lights, keeping order."""
     registry = er.async_get(hass)
@@ -120,19 +157,17 @@ def expand_lights(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
     for entity_id in entity_ids:
         entry = registry.async_get(entity_id)
         state = hass.states.get(entity_id)
-        if (entry is None or entry.platform != "zha") and state is None:
+        if not is_bulb_entry(entry) and state is None:
             # A registered entity without a state is still loading; an unknown one
             # is only worth waiting for while Home Assistant is starting up.
             if entry is not None or hass.state is not CoreState.running:
                 raise BulbsNotReady(f"{entity_id} is not available yet")
             raise BulbResolveError(f"{entity_id} does not exist")
         members = state.attributes.get("entity_id") if state else None
-        if (entry is None or entry.platform != "zha") and isinstance(members, list | tuple):
+        if not is_bulb_entry(entry) and isinstance(members, list | tuple):
             result.extend(expand_lights(hass, list(members)))
         elif (entry is not None and entry.platform == "group") or (
-            (entry is None or entry.platform != "zha")
-            and state is not None
-            and state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            not is_bulb_entry(entry) and state is not None and state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
         ):
             # A group helper reports its members only once it has loaded; at boot
             # it is a restored "unavailable" placeholder without them.
@@ -179,11 +214,24 @@ def _zha_group_ieees(hass: HomeAssistant, group_id: int) -> set[str]:
     return {str(m.device.ieee).lower() for m in group.members}
 
 
-def _ieees(hass: HomeAssistant, entity_ids: list[str], depth: int = 0) -> set[str]:
-    """The Zigbee devices behind lights: ZHA lights, ZHA group lights and light group helpers.
+def _z2m_group_ieees(hass: HomeAssistant, unique_id: str) -> set[str]:
+    """IEEE addresses of a Zigbee2MQTT group light's members, from a running bridge (else empty)."""
+    if (match := _Z2M_GROUP_UNIQUE_ID.match(unique_id)) is None:
+        return set()
+    from .hub import DATA_HUB  # noqa: PLC0415
 
-    ZHA group lights have no member list in their state (unlike group helpers),
-    so their members come from ZHA itself. Best effort; unknown lights add nothing.
+    hub = hass.data.get(DATA_HUB)
+    bridge = hub.z2m.get(match["base"]) if hub is not None else None
+    group = bridge.groups.get(int(match["gid"])) if bridge is not None else None
+    return {str(m.get("ieee_address", "")).lower() for m in (group or {}).get("members") or []}
+
+
+def _ieees(hass: HomeAssistant, entity_ids: list[str], depth: int = 0) -> set[str]:
+    """The Zigbee devices behind lights: ZHA and Zigbee2MQTT lights, their group lights and light group helpers.
+
+    ZHA and Zigbee2MQTT group lights have no member list in their state (unlike
+    group helpers), so their members come from ZHA or Zigbee2MQTT itself. Best
+    effort; unknown lights add nothing.
     """
     registry = er.async_get(hass)
     found: set[str] = set()
@@ -197,6 +245,13 @@ def _ieees(hass: HomeAssistant, entity_ids: list[str], depth: int = 0) -> set[st
             elif match := _ZHA_GROUP_UNIQUE_ID.search(entry.unique_id):
                 found |= _zha_group_ieees(hass, int(match["gid"], 16))
             continue
+        if entry is not None and entry.platform == "mqtt":
+            if match := _Z2M_UNIQUE_ID.match(entry.unique_id):
+                found.add(match["ieee"].lower())
+                continue
+            if members := _z2m_group_ieees(hass, entry.unique_id):
+                found |= members
+                continue
         state = hass.states.get(entity_id)
         members = state.attributes.get("entity_id") if state else None
         if isinstance(members, list | tuple):
@@ -231,15 +286,57 @@ def adaptive_lighting_switches(hass: HomeAssistant, light_ids: list[str]) -> lis
     return sorted(dict.fromkeys(found))
 
 
-def resolve_bulbs(hass: HomeAssistant, entity_ids: list[str], room_format: str = "auto") -> list[Bulb]:
-    """Map light entities to ZHA IEEE address + endpoint (+ model, color format)."""
+def _z2m_bulb(entity_id: str, unique_id: str, device: dr.DeviceEntry | None, base_topics: list[str]) -> Bulb:
+    match = _Z2M_UNIQUE_ID.match(unique_id)
+    assert match is not None
+    rest = match["rest"]
+    for base in sorted(base_topics, key=len, reverse=True):
+        if rest == f"_{base}":
+            endpoint_name = None
+        elif rest.endswith(f"_{base}"):
+            endpoint_name = rest[1 : -len(base) - 1]
+        else:
+            continue
+        return Bulb(
+            entity_id,
+            match["ieee"].lower(),
+            int(endpoint_name) if endpoint_name and endpoint_name.isdigit() else 0,
+            # Zigbee2MQTT puts its model code in model_id and the description in model.
+            model=(device.model_id or device.model) if device else None,
+            manufacturer=device.manufacturer if device else None,
+            stack=STACK_Z2M,
+            endpoint_name=endpoint_name,
+            base_topic=base,
+        )
+    raise BulbResolveError(
+        f"{entity_id} is a Zigbee2MQTT light under an unknown base topic ({unique_id}; known: {', '.join(base_topics)})"
+    )
+
+
+def resolve_bulbs(
+    hass: HomeAssistant,
+    entity_ids: list[str],
+    room_format: str = "auto",
+    base_topics: list[str] | None = None,
+) -> list[Bulb]:
+    """Map light entities to their Zigbee device and endpoint (+ model, color format).
+
+    ``base_topics`` are the Zigbee2MQTT instances a light may belong to.
+    Raises MixedZigbeeStacks if the lights are on more than one network.
+    """
     registry = er.async_get(hass)
     devices = dr.async_get(hass)
+    bases = base_topics or [DEFAULT_Z2M_BASE_TOPIC]
     bulbs: list[Bulb] = []
     for entity_id in expand_lights(hass, entity_ids):
         entry = registry.async_get(entity_id)
+        if is_z2m_light(entry):
+            assert entry is not None
+            device = devices.async_get(entry.device_id) if entry.device_id else None
+            bulbs.append(_with_format(_z2m_bulb(entity_id, entry.unique_id, device, bases), room_format))
+            continue
         if entry is None or entry.platform != "zha":
-            raise BulbResolveError(f"{entity_id} is not a ZHA light")
+            raise BulbResolveError(f"{entity_id} is not a ZHA or Zigbee2MQTT light")
         match = _ZHA_UNIQUE_ID.match(entry.unique_id)
         if match is None:
             raise BulbResolveError(f"Cannot read IEEE/endpoint from {entity_id} ({entry.unique_id})")
@@ -253,19 +350,14 @@ def resolve_bulbs(hass: HomeAssistant, entity_ids: list[str], room_format: str =
         )
         bulbs.append(_with_format(bulb, room_format))
     if not bulbs:
-        raise BulbResolveError("No ZHA lights selected")
+        raise BulbResolveError("No Zigbee lights selected")
+    if len({b.network for b in bulbs}) > 1:
+        raise MixedZigbeeStacks("A room's lights must all be on ZHA or all on the same Zigbee2MQTT")
     return bulbs
 
 
 def _with_format(bulb: Bulb, room_format: str) -> Bulb:
-    return Bulb(
-        bulb.entity_id,
-        bulb.ieee,
-        bulb.endpoint,
-        bulb.model,
-        bulb.manufacturer,
-        default_color_format(bulb, room_format),
-    )
+    return replace(bulb, color_format=default_color_format(bulb, room_format))
 
 
 def color_record(values: dict[Any, Any]) -> dict[str, Any] | None:
@@ -304,6 +396,18 @@ def rgb_to_zcl_hs(rgb: tuple[int, int, int]) -> tuple[int, int]:
     """RGB -> ZCL CurrentHue / CurrentSaturation (0-254)."""
     h, s, _v = colorsys.rgb_to_hsv(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255)
     return min(254, round(h * 254)), min(254, round(s * 254))
+
+
+def color_frame(
+    rgb: tuple[int, int, int] | None, transition_ds: int, fmt: str, *, hue_gamut: bool
+) -> tuple[int, dict[str, int]]:
+    """ZCL command id and parameters (zigpy names) for a color change in the given format."""
+    assert rgb is not None
+    if fmt == COLOR_HS:
+        hue, sat = rgb_to_zcl_hs(rgb)
+        return MOVE_TO_HUE_SAT, {"hue": hue, "saturation": sat, "transition_time": transition_ds}
+    x, y = rgb_to_zcl_xy(rgb, hue_gamut=hue_gamut)
+    return MOVE_TO_COLOR, {"color_x": x, "color_y": y, "transition_time": transition_ds}
 
 
 class ZhaOutput:
@@ -349,6 +453,9 @@ class ZhaOutput:
     def invalidate(self) -> None:
         """Forget cached cluster objects (ZHA reloaded)."""
         self._clusters.clear()
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {"zigbee_stack": STACK_ZHA, "zha_direct": self._direct}
 
     async def async_send(self, cmd: Command) -> float:
         """Send one frame; return its round-trip time in seconds. Raises on failure."""
@@ -426,17 +533,12 @@ class ZhaOutput:
 
     def _color_frame(self, cmd: Command) -> tuple[int, dict[str, int]]:
         """ZCL command id and parameters for a color change, in the target's format."""
-        assert cmd.rgb is not None
         if cmd.target == GROUP:
             fmt, hue_gamut = self.group_format, self._group_hue
         else:
             bulb = self.bulbs[cmd.target]
             fmt, hue_gamut = bulb.color_format, bulb.is_hue
-        if fmt == COLOR_HS:
-            hue, sat = rgb_to_zcl_hs(cmd.rgb)
-            return MOVE_TO_HUE_SAT, {"hue": hue, "saturation": sat, "transition_time": cmd.transition_ds}
-        x, y = rgb_to_zcl_xy(cmd.rgb, hue_gamut=hue_gamut)
-        return MOVE_TO_COLOR, {"color_x": x, "color_y": y, "transition_time": cmd.transition_ds}
+        return color_frame(cmd.rgb, cmd.transition_ds, fmt, hue_gamut=hue_gamut)
 
     async def _send_direct(self, cmd: Command) -> None:
         if cmd.level is not None:

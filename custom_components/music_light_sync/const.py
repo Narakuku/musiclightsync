@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "music_light_sync"
-VERSION: Final = "0.3.5"
+VERSION: Final = "0.4.0"
 
 # Config entry data
 CONF_HOST: Final = "host"
@@ -14,9 +14,10 @@ CONF_NAME: Final = "name"
 CONF_LIGHTS: Final = "lights"
 CONF_IDENTITY: Final = "identity"
 CONF_AREA: Final = "area"  # the room (Home Assistant area) this entry lights
+CONF_Z2M_BASE_TOPIC: Final = "z2m_base_topic"  # Zigbee2MQTT rooms: the instance their bulbs are on
 
 # Options
-CONF_ZHA_GROUP_ID: Final = "zha_group_id"
+CONF_ZHA_GROUP_ID: Final = "zha_group_id"  # the room's ZHA or Zigbee2MQTT group (key kept from 0.3)
 CONF_RATE_MAX: Final = "rate_max"
 CONF_GROUP_MIN_INTERVAL: Final = "group_min_interval"
 CONF_MIN_BRIGHTNESS: Final = "min_brightness"
@@ -52,6 +53,8 @@ DEFAULT_MIN_BRIGHTNESS: Final = 15  # percent
 DEFAULT_MAX_BRIGHTNESS: Final = 100  # percent
 DEFAULT_END_DELAY: Final = 10  # seconds of silence before restoring the lights
 DEFAULT_AMBIENT_PERIOD: Final = 10  # seconds for a full palette walk
+
+DEFAULT_Z2M_BASE_TOPIC: Final = "zigbee2mqtt"
 
 SENDSPIN_PATH: Final = "/sendspin"
 

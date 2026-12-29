@@ -1,4 +1,4 @@
-"""Runs a light show session: wires Sendspin features -> engine -> governor -> ZHA.
+"""Runs a light show session: wires Sendspin features -> engine -> governor -> ZHA or Zigbee2MQTT.
 
 Session lifecycle (only while the Sync switch is on):
 
@@ -54,6 +54,7 @@ from .const import (
     CONF_PORT,
     CONF_RATE_MAX,
     CONF_SHOW_MODE,
+    CONF_Z2M_BASE_TOPIC,
     CONF_ZHA_GROUP_ID,
     DEFAULT_AMBIENT_PERIOD,
     DEFAULT_END_DELAY,
@@ -64,6 +65,7 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_RATE_MAX,
     DEFAULT_SHOW_MODE,
+    DEFAULT_Z2M_BASE_TOPIC,
     DOMAIN,
     LAYOUT_FLOOR_PLAN,
     LAYOUT_MANUAL,
@@ -81,7 +83,10 @@ from .hub import async_get_hub
 from .music_context import MusicContext, music_context
 from .palette import build_palette
 from .sendspin_link import LinkState, SendspinLink
+from .z2m import Z2mOutput
 from .zigbee import (
+    STACK_Z2M,
+    STACK_ZHA,
     Bulb,
     ZhaOutput,
     adaptive_lighting_switches,
@@ -217,6 +222,8 @@ class LightSyncController:
         self.light_ids: list[str] = list(entry.data[CONF_LIGHTS])
         self.area_id: str | None = entry.data.get(CONF_AREA)
         self.group_id: int | None = opts.get(CONF_ZHA_GROUP_ID) or None
+        self.base_topic: str = entry.data.get(CONF_Z2M_BASE_TOPIC) or DEFAULT_Z2M_BASE_TOPIC
+        self.network = STACK_ZHA  # the Zigbee network the bulbs are on, once resolved
         self.pause_entities: list[str] = list(opts.get(CONF_PAUSE_ENTITIES, []))
         self.pause_adaptive = bool(opts.get(CONF_PAUSE_ADAPTIVE, DEFAULT_PAUSE_ADAPTIVE))
         self.end_delay_s = float(opts.get(CONF_END_DELAY, DEFAULT_END_DELAY))
@@ -235,7 +242,7 @@ class LightSyncController:
         self.layout_in_use = "row"
         self.color_format: str = opts.get(CONF_COLOR_FORMAT, COLOR_FORMAT_AUTO)
         self.rate_max = float(opts.get(CONF_RATE_MAX, DEFAULT_RATE_MAX))
-        # One Zigbee budget for the whole house: every room shares the coordinator.
+        # One Zigbee budget per network: rooms on the same coordinator share it.
         self.hub = async_get_hub(hass)
         self.governor = Governor(airtime=self.hub.airtime)
         self.show_group: str | None = None  # Sendspin group we play in (shared show key)
@@ -247,7 +254,7 @@ class LightSyncController:
         self.intensity = 1.0
 
         self.bulbs: list[Bulb] = []
-        self.output: ZhaOutput | None = None
+        self.output: ZhaOutput | Z2mOutput | None = None
         self.engine: EffectEngine | None = None
 
         port = int(entry.data.get(CONF_PORT, DEFAULT_PORT))
@@ -287,10 +294,15 @@ class LightSyncController:
 
     def prepare(self) -> None:
         """Resolve bulbs and build the engines (raises BulbResolveError / BulbsNotReady)."""
-        self.bulbs = resolve_bulbs(self.hass, self.light_ids, self.color_format)
+        self.bulbs = resolve_bulbs(self.hass, self.light_ids, self.color_format, [self.base_topic])
         if self.area_id is None:
             self.area_id = room_area_of(self.hass, [b.entity_id for b in self.bulbs])
-        self.output = ZhaOutput(self.hass, self.bulbs, self.group_id)
+        self.network = self.bulbs[0].network
+        self.governor.airtime = self.hub.airtime_for(self.network)
+        if self.bulbs[0].stack == STACK_Z2M:
+            self.output = Z2mOutput(self.hass, self.bulbs, self.group_id, self.hub.z2m_bridge(self.base_topic))
+        else:
+            self.output = ZhaOutput(self.hass, self.bulbs, self.group_id)
         layout = self._room_layout()
         settings = EngineSettings(
             bulbs=len(self.bulbs),
@@ -306,6 +318,11 @@ class LightSyncController:
         self.engine = EffectEngine(settings, self.mode)
         self.engine.intensity = self.intensity
         self.engine.budget_per_s = self.governor.rate
+
+    async def async_start_stack(self) -> None:
+        """Connect to the bulbs' Zigbee stack where that needs a link (Zigbee2MQTT over MQTT)."""
+        if isinstance(self.output, Z2mOutput):
+            await self.hub.async_start_z2m(self.base_topic)
 
     def _room_layout(self) -> list[tuple[float, float]] | None:
         """Bulb positions: the floor plan's pins, else the layout text, else a row."""
@@ -473,6 +490,7 @@ class LightSyncController:
             "following_speaker": self._speaker_name(),
             "color_formats": sorted({f"{b.model or '?'}: {b.color_format}" for b in self.bulbs}),
             "music_assistant_error": self.hub.groups.last_error if self.hub.groups else None,
+            **(self.output.diagnostics() if self.output else {}),
             "zigbee_rtt_ms": None if gov.rtt_s is None else round(gov.rtt_s * 1000),
             "lead_ms": round(self._lead_us() / 1000),
             "frames_sent": gov.stats.sent,
