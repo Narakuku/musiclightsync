@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_OFF, STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
@@ -132,13 +134,13 @@ class Session(StrEnum):
 
 
 def parse_layout(
-    text: str | None, bulbs: int | list[str], names: dict[str, str] | None = None
+    text: str | None, bulbs: int | list[str], names: dict[str, str] | dict[str, list[str]] | None = None
 ) -> list[tuple[float, float]] | None:
     """Bulb positions (0..1) in bulb order, from lines of "x, y" (0-100).
 
     A line may name its bulb: "light.dining_bulb_1: 22, 29" (entity id, so the
     order of the Lights list doesn't matter), "Dining bulb 1: 22, 29" (its name,
-    from ``names``: entity id -> name, case-insensitive) or "3: 76, 72" (bulb
+    from ``names``: entity id -> its name(s), case-insensitive) or "3: 76, 72" (bulb
     number in the Lights list). Lines without a name fill the other bulbs in
     Lights order. ``bulbs`` is the room's light entity ids in order (or just
     their count). None if no text.
@@ -148,7 +150,13 @@ def parse_layout(
     ids = [f"#{i}" for i in range(bulbs)] if isinstance(bulbs, int) else list(bulbs)
     count = len(ids)
     by_object_id = {e.split(".", 1)[-1]: i for i, e in enumerate(ids)}
-    by_name = {name.strip().casefold(): ids.index(e) for e, name in (names or {}).items() if e in ids and name}
+    by_name = {
+        name.strip().casefold(): ids.index(e)
+        for e, known in (names or {}).items()
+        if e in ids
+        for name in ([known] if isinstance(known, str) else known)
+        if name
+    }
     points: list[tuple[float, float] | None] = [None] * count
     unnamed: list[tuple[float, float]] = []
     for raw in text.replace(";", "\n").splitlines():
@@ -188,13 +196,31 @@ def parse_layout(
     return [p for p in points if p is not None]
 
 
-def light_names(hass: HomeAssistant, entity_ids: list[str]) -> dict[str, str]:
-    """Each light's name as shown in Home Assistant (for naming bulbs in the layout)."""
-    names = {}
+def light_names(hass: HomeAssistant, entity_ids: list[str]) -> dict[str, list[str]]:
+    """The names each light is known by in Home Assistant (for naming bulbs in the layout).
+
+    From the entity and device registries, which are loaded before the room
+    starts, plus the live state's name when there is one. At startup MQTT
+    lights (Zigbee2MQTT) have no state until MQTT has rediscovered them, so a
+    state-only lookup would silently drop the layout after every restart.
+    """
+    entities = er.async_get(hass)
+    devices = dr.async_get(hass)
+    names: dict[str, list[str]] = {}
     for entity_id in entity_ids:
+        found: list[str] = []
         state = hass.states.get(entity_id)
         if state is not None and (name := state.attributes.get("friendly_name")):
-            names[entity_id] = str(name)
+            found.append(str(name))
+        entry = entities.async_get(entity_id)
+        if entry is not None:
+            own = entry.name or entry.original_name
+            device = devices.async_get(entry.device_id) if entry.device_id else None
+            device_name = (device.name_by_user or device.name) if device else None
+            if entry.has_entity_name and device_name:
+                found.append(f"{device_name} {own}" if own else device_name)
+            found += [n for n in (entry.name, entry.original_name, device_name) if n]
+        names[entity_id] = list(dict.fromkeys(found))
     return names
 
 

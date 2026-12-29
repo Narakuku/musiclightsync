@@ -393,3 +393,23 @@ def test_layout_lines_can_name_bulbs_by_their_name() -> None:
     names = {"light.0x01": "F3-KAJPLATS-E14-01", "light.0x02": "F3-KAJPLATS-E14-02"}
     layout = parse_layout("f3-kajplats-e14-02: 40, 12\nF3-KAJPLATS-E14-01: 20, 12", ids, names)
     assert layout == [(0.2, 0.12), (0.4, 0.12)]
+
+
+def test_layout_names_resolve_at_startup_before_mqtt_lights_have_a_state(hass: HomeAssistant) -> None:
+    """After a restart the room loads before MQTT rediscovers the Zigbee2MQTT lights (no state yet)."""
+    from custom_components.music_light_sync.controller import light_names, parse_layout  # noqa: PLC0415
+
+    owner = MockConfigEntry(domain="mqtt")
+    owner.add_to_hass(hass)
+    ids = []
+    for i in (1, 2):
+        device = dr.async_get(hass).async_get_or_create(
+            config_entry_id=owner.entry_id, identifiers={("mqtt", f"z2m_{i}")}, name=f"F3-KAJPLATS-E14-0{i}"
+        )
+        entry = er.async_get(hass).async_get_or_create(
+            "light", "mqtt", f"0x0{i}_light_zigbee2mqtt", device_id=device.id, has_entity_name=True
+        )
+        ids.append(entry.entity_id)
+    assert all(hass.states.get(e) is None for e in ids)
+    layout = parse_layout("F3-KAJPLATS-E14-02: 40, 12\nF3-KAJPLATS-E14-01: 20, 12", ids, light_names(hass, ids))
+    assert layout == [(0.2, 0.12), (0.4, 0.12)]
