@@ -52,7 +52,7 @@ Rooms work together:
 - **Bar color shift:** every bulb changes palette color on each bar. With a ZHA group this takes one multicast frame per bar.
 - **Max reactive:** each bulb follows its own frequency band, bass on the first bulb.
 - **Ambient palette:** album-art colors drift slowly. This works without beat analysis.
-- **Rotate:** each bulb passes its color to the next one on every beat, so the colors spin around the light like a ball. Rings come from the layout: bulbs in rows (the levels of a chandelier, `y` = level, `x` = position around it) are one ring per row, spinning the same way; otherwise all bulbs are one ring, ordered around their middle. Brightness is set once and only colors move, one frame per bulb per step, so at fast tempos or with many bulbs it steps every 2 or 4 beats to stay in the frame budget.
+- **Rotate:** a soft color gradient glides round the light like a slowly spinning ball. Each ring shows a loop through a few album-art colors (about one per two bulbs), so neighbouring bulbs are close shades; on every beat the loop moves half a bulb on and each bulb fades to its new shade over the whole beat, so colors flow round instead of jumping (a full turn of a 4-bulb level takes 8 beats). Rings come from the layout: bulbs in rows (the levels of a chandelier, `y` = level, `x` = position around it) are one ring per row, all turning together; otherwise all bulbs are one ring, ordered around their middle. Brightness is set once and only colors move, one frame per bulb per step, so at fast tempos or with many bulbs it steps every 2 or 4 beats to stay in the frame budget.
 
 ### Lighting rules built in
 

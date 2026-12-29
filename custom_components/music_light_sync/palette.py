@@ -52,6 +52,30 @@ def hue_of(rgb: RGB) -> float:
     return _to_hsv(rgb)[0]
 
 
+def blend(a: RGB, b: RGB, t: float) -> RGB:
+    """A color ``t`` (0..1) of the way from ``a`` to ``b``, the short way round the hue wheel.
+
+    Hue, saturation and brightness are blended separately, so the colors in
+    between stay vivid instead of going grey as a plain RGB mix would.
+    """
+    ha, sa, va = _to_hsv(a)
+    hb, sb, vb = _to_hsv(b)
+    if sa < 0.05:
+        ha = hb
+    if sb < 0.05:
+        hb = ha
+    dh = (hb - ha + 0.5) % 1.0 - 0.5
+    return _to_rgb(ha + dh * t, sa + (sb - sa) * t, va + (vb - va) * t)
+
+
+def gradient_loop(colors: list[RGB], position: float) -> RGB:
+    """The color at ``position`` (0..1, wrapping) on a loop through ``colors`` and back to the first."""
+    k = len(colors)
+    x = (position % 1.0) * k
+    i = int(x) % k
+    return blend(colors[i], colors[(i + 1) % k], x - int(x))
+
+
 def hue_distance(a: float, b: float) -> float:
     """Shortest distance between two hues on a 0..1 wheel."""
     d = abs(a - b) % 1.0

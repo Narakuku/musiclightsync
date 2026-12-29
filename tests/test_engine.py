@@ -314,25 +314,51 @@ def test_rings_follow_the_levels_of_the_layout() -> None:
     assert EffectEngine(EngineSettings(bulbs=3), Mode.ROTATE).rings() == [[0, 1, 2]]
 
 
-def test_rotate_passes_each_color_to_the_next_bulb_on_the_beat() -> None:
+def _rgb_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    return sum((x - y) ** 2 for x, y in zip(a, b, strict=True)) ** 0.5
+
+
+def test_rotate_glides_a_gradient_round_each_level() -> None:
     engine = EffectEngine(EngineSettings(bulbs=8, layout=SPUTNIK), Mode.ROTATE)
     engine.budget_per_s = 20
-    engine.set_palette([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)])
-    beats = feed_beats(engine, 1_000_000, 8)  # 120 BPM: 8 bulbs x 2 steps/s = 16 <= 0.85 x 20
-    sent = run(engine, 0, 5_000_000)
-    colors = {}
+    engine.set_palette([(255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 0)])
+    beats = feed_beats(engine, 1_000_000, 9)  # 120 BPM: 8 bulbs x 2 steps/s = 16 <= 0.85 x 20
+    sent = run(engine, 0, 6_000_000)
+    colors: dict[int, dict[int, tuple[int, int, int]]] = {}
+    fades = set()
     for _, c in sent:
         if c.rgb is not None:
             colors.setdefault(c.effect_us, {})[c.target] = c.rgb
+            fades.add(c.transition_ds)
     steps = [colors[b] for b in beats if b in colors]
     assert len(steps) == len(beats)  # a step on every beat
-    for before, after in itertools.pairwise(steps):
+    assert fades == {round(0.9 * 500_000 / 100_000)}  # each step fades over the time to the next
+    full_switch = _rgb_distance((255, 0, 0), (0, 0, 255))
+    for step in steps:
         for ring in ([0, 1, 2, 3], [4, 5, 6, 7]):
             for pos, bulb in enumerate(ring):
-                assert after[ring[(pos + 1) % 4]] == before[bulb]  # moved one bulb on
-    assert steps[0][0] == steps[0][4]  # the levels spin together
+                # Neighbours are shades of each other, not different colors.
+                assert _rgb_distance(step[bulb], step[ring[(pos + 1) % 4]]) < 0.8 * full_switch
+    for before, after in itertools.pairwise(steps):
+        # Each step changes a bulb only a little...
+        assert all(_rgb_distance(before[b], after[b]) < 0.5 * full_switch for b in range(8))
+    for before, after in zip(steps, steps[2:], strict=False):
+        # ...and two steps move the whole pattern on by one bulb.
+        for ring in ([0, 1, 2, 3], [4, 5, 6, 7]):
+            for pos, bulb in enumerate(ring):
+                assert _rgb_distance(after[ring[(pos + 1) % 4]], before[bulb]) <= 2
+    assert steps[0][0] == steps[0][4]  # the levels turn together
     levels = [c for _, c in sent if c.level is not None]
     assert len(levels) == 8  # brightness set once, then only colors move
+
+
+def test_gradient_blends_through_vivid_hues() -> None:
+    from custom_components.music_light_sync.palette import blend, gradient_loop  # noqa: PLC0415
+
+    assert blend((255, 0, 0), (0, 0, 255), 0.5) == (255, 0, 255)  # magenta, not a dim purple-grey
+    assert gradient_loop([(255, 0, 0), (0, 0, 255)], 0.0) == (255, 0, 0)
+    assert gradient_loop([(255, 0, 0), (0, 0, 255)], 0.5) == (0, 0, 255)
+    assert gradient_loop([(255, 0, 0), (0, 0, 255)], 1.0) == (255, 0, 0)  # a loop
 
 
 def test_rotate_steps_less_often_when_it_would_exceed_the_budget() -> None:

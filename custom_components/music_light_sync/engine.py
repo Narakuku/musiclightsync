@@ -34,7 +34,7 @@ from .model import (  # noqa: F401 - re-exported for callers and tests
     Command,
 )
 from .model import ds as _ds
-from .palette import FALLBACK_PALETTE, RGB
+from .palette import FALLBACK_PALETTE, RGB, gradient_loop, hue_distance, hue_of
 from .tempo import OnsetTempo
 
 # Beats/peaks older than this no longer count as "music has a pulse".
@@ -57,7 +57,11 @@ PHASE_GAIN = 0.3
 FLYWHEEL_US = 30_000_000
 AUDIBLE_DB = -45.0  # loudness above this counts as music playing
 ROTATE_BUDGET_SHARE = 0.85  # Rotate sends colors only, so it may use most of the budget
-ROTATE_TRANSITION_DS = 2  # a crisp step: the color moves on rather than smearing round
+# Rotate glides: the ring shows a gradient through a few palette colors, which
+# moves this fraction of a bulb per step and fades over the whole step.
+ROTATE_STEP_BULBS = 0.5
+ROTATE_FADE_SHARE = 0.9  # of the time to the next step
+ROTATE_MIN_HUE_GAP = 0.08  # palette colors closer than this on the hue wheel count as one
 ROW_GAP = 0.1  # of the layout's height: bulbs closer than this in y are one ring (level)
 
 DEFAULT_BEAT_US = 500_000  # 120 BPM until we know better
@@ -176,7 +180,7 @@ class EffectEngine:
         self._slot_us: int | None = None
         self._slot_bulb = 0
         self._last_level: list[int | None] = [None] * self.settings.bulbs
-        self._rotate_step = 0
+        self._rotate_phase = 0.0
         self._rotate_lit = False
         self.beat_source = "none"
 
@@ -596,11 +600,29 @@ class EffectEngine:
         cy = statistics.fmean(p[1] for p in layout)
         return [sorted(range(s.bulbs), key=lambda i: math.atan2(layout[i][1] - cy, layout[i][0] - cx))]
 
-    def _rotate(self, ts: int, out: list[Command]) -> None:
-        """Colors pass to the next bulb around each ring on the beat, like a spinning ball.
+    def _rotate_colors(self, ring_size: int) -> list[RGB]:
+        """The palette colors the gradient runs through: distinct hues, about one per two bulbs.
 
-        Every ring shows the same pattern (one palette color per position), so
-        the levels of a chandelier spin together. One color frame per bulb per
+        With few colors per ring, neighbouring bulbs are close shades and every
+        step changes a bulb only a little.
+        """
+        count = max(2, min(4, ring_size // 2))
+        chosen: list[RGB] = []
+        for color in self._palette:
+            if all(hue_distance(hue_of(color), hue_of(c)) >= ROTATE_MIN_HUE_GAP for c in chosen):
+                chosen.append(color)
+            if len(chosen) == count:
+                break
+        return chosen if len(chosen) >= 2 else [*chosen, *self._palette[:2]][:2]
+
+    def _rotate(self, ts: int, out: list[Command]) -> None:
+        """A color gradient that glides round each ring on the beat, like a slowly spinning ball.
+
+        Each ring shows a loop through a few palette colors spread over its
+        bulbs, so neighbours are close shades. Every step moves the loop half a
+        bulb on, and each bulb fades to its new shade over the whole step: the
+        colors flow round instead of jumping. All rings show the same loop, so
+        the levels of a chandelier turn together. One color frame per bulb per
         step: at a fast tempo or with many bulbs it steps every 2 or 4 beats.
         """
         s = self.settings
@@ -614,12 +636,14 @@ class EffectEngine:
             divisor *= 2
         if self._beat_index % divisor:
             return
-        self._rotate_step += 1
+        self._rotate_phase += ROTATE_STEP_BULBS
+        fade = _ds(ROTATE_FADE_SHARE * self.beat_interval_us * divisor)
         for ring in self.rings():
             n = len(ring)
+            colors = self._rotate_colors(n)
             for position, bulb in enumerate(ring):
-                color = self._color((position - self._rotate_step) % n)
-                out.append(Command(ts, bulb, None, color, ROTATE_TRANSITION_DS, PRIO_BEAT))
+                color = gradient_loop(colors, (position - self._rotate_phase) / n)
+                out.append(Command(ts, bulb, None, color, fade, PRIO_BEAT))
 
     def _reactive(self, horizon: int, out: list[Command]) -> None:
         """Round-robin per-bulb levels from one frequency band each."""
