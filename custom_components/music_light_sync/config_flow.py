@@ -402,14 +402,14 @@ def _layout_error(hass: HomeAssistant, text: str | None, light_ids: list[str]) -
     """Validate the bulb layout text against the number of configured bulbs."""
     if not text or not text.strip():
         return None
-    from .controller import parse_layout  # noqa: PLC0415
+    from .controller import light_names, parse_layout  # noqa: PLC0415
 
     try:
         ids = [b.entity_id for b in resolve_bulbs(hass, light_ids)]
     except BulbResolveError:
         return None
     try:
-        parse_layout(text, ids)
+        parse_layout(text, ids, light_names(hass, ids))
     except ValueError:
         return "layout_invalid"
     return None

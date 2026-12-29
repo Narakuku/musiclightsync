@@ -131,19 +131,24 @@ class Session(StrEnum):
     STREAM = "stream"
 
 
-def parse_layout(text: str | None, bulbs: int | list[str]) -> list[tuple[float, float]] | None:
+def parse_layout(
+    text: str | None, bulbs: int | list[str], names: dict[str, str] | None = None
+) -> list[tuple[float, float]] | None:
     """Bulb positions (0..1) in bulb order, from lines of "x, y" (0-100).
 
     A line may name its bulb: "light.dining_bulb_1: 22, 29" (entity id, so the
-    order of the Lights list doesn't matter) or "3: 76, 72" (bulb number in the
-    Lights list). Lines without a name fill the other bulbs in Lights order. ``bulbs`` is the
-    room's light entity ids in order (or just their count). None if no text.
+    order of the Lights list doesn't matter), "Dining bulb 1: 22, 29" (its name,
+    from ``names``: entity id -> name, case-insensitive) or "3: 76, 72" (bulb
+    number in the Lights list). Lines without a name fill the other bulbs in
+    Lights order. ``bulbs`` is the room's light entity ids in order (or just
+    their count). None if no text.
     """
     if not text or not text.strip():
         return None
     ids = [f"#{i}" for i in range(bulbs)] if isinstance(bulbs, int) else list(bulbs)
     count = len(ids)
     by_object_id = {e.split(".", 1)[-1]: i for i, e in enumerate(ids)}
+    by_name = {name.strip().casefold(): ids.index(e) for e, name in (names or {}).items() if e in ids and name}
     points: list[tuple[float, float] | None] = [None] * count
     unnamed: list[tuple[float, float]] = []
     for raw in text.replace(";", "\n").splitlines():
@@ -164,7 +169,7 @@ def parse_layout(text: str | None, bulbs: int | list[str]) -> list[tuple[float, 
             index = int(key) - 1
             if not 0 <= index < count:
                 raise ValueError(f"there is no bulb {key} (the room has {count})")
-        elif (found := by_object_id.get(key.split(".", 1)[-1])) is None:
+        elif (found := by_name.get(key.casefold(), by_object_id.get(key.split(".", 1)[-1]))) is None:
             raise ValueError(f"{key} is not one of this room's lights")
         else:
             index = found
@@ -181,6 +186,16 @@ def parse_layout(text: str | None, bulbs: int | list[str]) -> list[tuple[float, 
         missing = [ids[i] if not isinstance(bulbs, int) else str(i + 1) for i, p in enumerate(points) if p is None]
         raise ValueError(f"no position for {', '.join(missing)}")
     return [p for p in points if p is not None]
+
+
+def light_names(hass: HomeAssistant, entity_ids: list[str]) -> dict[str, str]:
+    """Each light's name as shown in Home Assistant (for naming bulbs in the layout)."""
+    names = {}
+    for entity_id in entity_ids:
+        state = hass.states.get(entity_id)
+        if state is not None and (name := state.attributes.get("friendly_name")):
+            names[entity_id] = str(name)
+    return names
 
 
 def _pct_to_level(pct: float) -> int:
@@ -337,7 +352,8 @@ class LightSyncController:
             self.layout_in_use = "floor plan"
             return self.floor_positions
         try:
-            layout = parse_layout(self._layout_text, [b.entity_id for b in self.bulbs])
+            ids = [b.entity_id for b in self.bulbs]
+            layout = parse_layout(self._layout_text, ids, light_names(self.hass, ids))
         except ValueError as err:
             _LOGGER.warning("%s: ignoring bulb layout (%s); using configured order", self.name, err)
             layout = None

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from homeassistant.helpers.storage import Store
 from .const import (
     CONF_AREA,
     CONF_FALLBACK_PLAYER,
+    CONF_LAYOUT,
     CONF_LAYOUT_SOURCE,
     CONF_LIGHTS,
     CONF_MATCH_ROOMS,
@@ -107,6 +109,10 @@ def rename_in_config(
     if old in options.get(CONF_PAUSE_ENTITIES, []):
         new_options = dict(options)
         new_options[CONF_PAUSE_ENTITIES] = [new if e == old else e for e in options.get(CONF_PAUSE_ENTITIES, [])]
+    layout = options.get(CONF_LAYOUT)
+    if layout and re.search(rf"(?m)^\s*{re.escape(old)}\s*:", layout):
+        new_options = dict(new_options or options)
+        new_options[CONF_LAYOUT] = re.sub(rf"(?m)^(\s*){re.escape(old)}(\s*:)", rf"\g<1>{new}\g<2>", layout)
     return new_data, new_options
 
 

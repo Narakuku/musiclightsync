@@ -378,3 +378,18 @@ async def test_options_refuse_floor_plan_with_unpinned_bulbs(hass: HomeAssistant
         result = await hass.config_entries.options.async_configure(result["flow_id"], values)
     assert result["errors"] == {CONF_LAYOUT_SOURCE: "not_pinned"}
     assert result["description_placeholders"]["unpinned"] == light
+
+
+def test_rename_updates_the_layout_lines_of_that_bulb() -> None:
+    options = {CONF_LAYOUT: "light.old: 20, 12\nlight.older: 40, 12\n3: 60, 12"}
+    _, new_options = rename_in_config({CONF_LIGHTS: ["light.old"]}, options, "light.old", "light.new")
+    assert new_options[CONF_LAYOUT] == "light.new: 20, 12\nlight.older: 40, 12\n3: 60, 12"
+
+
+def test_layout_lines_can_name_bulbs_by_their_name() -> None:
+    from custom_components.music_light_sync.controller import parse_layout  # noqa: PLC0415
+
+    ids = ["light.0x01", "light.0x02"]
+    names = {"light.0x01": "F3-KAJPLATS-E14-01", "light.0x02": "F3-KAJPLATS-E14-02"}
+    layout = parse_layout("f3-kajplats-e14-02: 40, 12\nF3-KAJPLATS-E14-01: 20, 12", ids, names)
+    assert layout == [(0.2, 0.12), (0.4, 0.12)]
