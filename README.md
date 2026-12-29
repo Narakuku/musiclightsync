@@ -30,7 +30,7 @@ Rooms work together:
 
 - **Party (lighting designer)** (default): runs the room the way a lighting operator would, following the club lighting rules below.
   - **Song structure.** It reads the track's loudness bar by bar and follows the story: *warm-up* → *groove* → *build* → *drop* → *peak* → *breakdown* → *outro*.
-    - Builds use one cool tone, dim and slow.
+    - Builds use one cool tone, dim and slow. A build is a steady rise of at least 2.5 dB over 6 bars and lasts at most 8 bars; a breakdown is at least 3 dB below the song's median. Pop and soundtracks, with only a few dB between verse and chorus, stay in groove instead.
     - A drop is an instant white hit on every bulb, with the biggest jump around the color wheel into the peak colors.
     - The last 20 seconds of a track return slowly to amber and warm white.
   - **Groupings** come from your room's layout:

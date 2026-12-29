@@ -86,6 +86,13 @@ ENERGY_SPAN_DB = 8.0  # 0/1 = 4 dB below/above the song's running average
 SLOW_ALPHA = 0.015
 FAST_ALPHA = 0.4
 DROP_DB = 5.0  # out of a breakdown
+# Calm sections need real dynamics, not the 1-2 dB a vocal entry or a busier
+# chorus brings in pop or a soundtrack (which would keep the room dim for half a minute):
+BUILD_RISE_DB = 2.5  # over BUILD_SPAN bars, most of them louder than the one before
+BUILD_SPAN = 6
+BUILD_STEP_DB = 0.2  # a bar this much louder than the previous one is rising (a vocal entry is one jump)
+BUILD_MAX_BARS = 8
+BREAKDOWN_DB = 3.0  # below the song's median
 DROP_BIG_DB = 8.0  # anywhere
 DROP_AFTER_BUILD_DB = 1.5  # above the build's loudest bar
 
@@ -574,13 +581,19 @@ class Director:
         self._energy = min(1.0, max(0.0, 0.5 + (self._fast - reference) / ENERGY_SPAN_DB))
 
     def _rising(self) -> bool:
-        """Bars of steadily rising loudness (3 bars by 2 dB, or 4 by 2 dB slowly): a build."""
-        h = list(self._bar_dbs)
-        for span in (3, 4):
-            w = h[-span:]
-            if len(w) == span and all(b >= a - 0.5 for a, b in itertools.pairwise(w)) and w[-1] - w[0] >= 2.0:
-                return True
-        return False
+        """Bars of steadily rising loudness: a build."""
+        w = list(self._bar_dbs)[-BUILD_SPAN:]
+        if len(w) < BUILD_SPAN:
+            return False
+        steps = [b - a for a, b in itertools.pairwise(w)]
+        steady = all(d >= -0.5 for d in steps) and sum(d >= BUILD_STEP_DB for d in steps) >= len(steps) - 1
+        return steady and w[-1] - w[0] >= BUILD_RISE_DB
+
+    def _below_median_db(self, loudness_db: float | None) -> float:
+        """How far this bar is below the song's median loudness (0 if unknown or above)."""
+        if loudness_db is None or len(self._bar_dbs) < 4:
+            return 0.0
+        return max(0.0, statistics.median(self._bar_dbs) - loudness_db)
 
     def _is_drop(self, beat: BeatInfo) -> bool:
         """The moment a build or breakdown releases into the loudest part."""
@@ -606,21 +619,22 @@ class Director:
             e = min(1.0, max(0.0, 0.5 + (beat.loudness_db - statistics.median(self._bar_dbs)) / ENERGY_SPAN_DB))
         if self.section is Section.DROP:
             return Section.PEAK
+        quiet = self._below_median_db(beat.loudness_db) >= BREAKDOWN_DB
         if self.section is Section.PEAK:
             if e >= 0.6:
                 return Section.PEAK
-            return Section.BREAKDOWN if e < 0.45 else Section.GROOVE
-        if self._rising() and e < 0.9:
+            return Section.BREAKDOWN if quiet else Section.GROOVE
+        if self._rising():
             return Section.BUILD
-        if self.section is Section.BUILD and self._section_bars < 16 and len(self._bar_dbs) >= 2:
+        if self.section is Section.BUILD and self._section_bars < BUILD_MAX_BARS and len(self._bar_dbs) >= 2:
             last, before = self._bar_dbs[-1], self._bar_dbs[-2]
-            if last >= before - 1.0:
-                return Section.BUILD  # a build holds until it drops or falls away
+            if last >= before - 0.5:
+                return Section.BUILD  # a build holds while it keeps rising, until it drops
         if self._section_bars < 2 and self.section is not Section.WARMUP:
             return self.section  # dwell at least two bars
         if self._bar_count <= 8 and e < 0.6:
             return Section.WARMUP
-        if e < 0.3:
+        if quiet:
             return Section.BREAKDOWN if self._bar_count > 16 else Section.WARMUP
         if e >= 0.92 and self._section_bars >= 8 and self._bar_count > 16 and self.section is Section.GROOVE:
             return Section.PEAK  # a sustained high section with no clear drop

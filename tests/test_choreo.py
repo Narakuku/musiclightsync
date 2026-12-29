@@ -7,6 +7,7 @@ and loudness arriving ahead of time the way Music Assistant streams them.
 from __future__ import annotations
 
 import itertools
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
@@ -556,3 +557,17 @@ def test_house_wide_show_is_lighter_on_zigbee_than_mirrored() -> None:
         mirrored_frames, _ = run(False, seed)
         assert house_worst <= HOUSE_SLOTS
         assert house_frames < mirrored_frames
+
+
+def test_pop_dynamics_stay_lively(monkeypatch) -> None:
+    """Verse/chorus 2 dB apart, a vocal entry, bar-to-bar wobble: no dim builds or breakdowns."""
+    wobble = [0.0, 0.8, -0.6, 0.4, -0.9, 0.7, -0.3, 0.5]
+    song = [(-12 + wobble[i % 8], 1, "verse") for i in range(16)]
+    song += [(-10 + wobble[i % 8], 1, "chorus") for i in range(16)]
+    song += [(-11.5 + wobble[i % 8], 1, "verse") for i in range(8)]
+    song += [(-9.5 + wobble[i % 8], 1, "chorus") for i in range(16)]
+    song += [(-11, 8, "outro")]
+    monkeypatch.setattr(sys.modules[__name__], "SONG", song)
+    show = run_song()
+    calm = [s for t, s in show.sections if s in (Section.BUILD, Section.BREAKDOWN)]
+    assert not calm, [s for _, s in show.sections]
