@@ -61,6 +61,9 @@ ROTATE_BUDGET_SHARE = 0.85  # Rotate sends colors only, so it may use most of th
 # moves this fraction of a bulb per step and fades over the whole step.
 ROTATE_STEP_BULBS = 0.5
 ROTATE_FADE_SHARE = 0.9  # of the time to the next step
+# Between hits the bulbs rest at this share of the hit level, so the colors stay
+# visible while the brightness still breathes with the music.
+ROTATE_FLOOR = 0.35
 ROTATE_MIN_HUE_GAP = 0.08  # palette colors closer than this on the hue wheel count as one
 ROW_GAP = 0.1  # of the layout's height: bulbs closer than this in y are one ring (level)
 
@@ -181,7 +184,7 @@ class EffectEngine:
         self._slot_bulb = 0
         self._last_level: list[int | None] = [None] * self.settings.bulbs
         self._rotate_phase = 0.0
-        self._rotate_lit = False
+        self._rotate_pulse = 0
         self.beat_source = "none"
 
     def set_mode(self, mode: Mode) -> None:
@@ -189,7 +192,6 @@ class EffectEngine:
         self.mode = mode
         self._slot_us = None
         self._slot_bulb = 0
-        self._rotate_lit = False
 
     def set_palette(self, colors: list[RGB]) -> None:
         """Replace the color palette (one entry per bulb or more)."""
@@ -616,34 +618,49 @@ class EffectEngine:
         return chosen if len(chosen) >= 2 else [*chosen, *self._palette[:2]][:2]
 
     def _rotate(self, ts: int, out: list[Command]) -> None:
-        """A color gradient that glides round each ring on the beat, like a slowly spinning ball.
+        """A color gradient that glides round each ring while the brightness hits on the beat.
 
-        Each ring shows a loop through a few palette colors spread over its
-        bulbs, so neighbours are close shades. Every step moves the loop half a
-        bulb on, and each bulb fades to its new shade over the whole step: the
-        colors flow round instead of jumping. All rings show the same loop, so
-        the levels of a chandelier turn together. One color frame per bulb per
-        step: at a fast tempo or with many bulbs it steps every 2 or 4 beats.
+        Pulses alternate: a hit (every bulb up, instantly, as high as the music
+        is loud) and a release (every bulb fades down to a floor that keeps the
+        colors visible, while the gradient moves half a bulb on and fades over
+        the next two pulses). In 4/4 the hits land on beats 1 and 3. Each ring
+        shows a loop through a few palette colors spread over its bulbs, so
+        neighbours are close shades; all rings turn together.
+
+        A hit is one level frame per bulb, a release one level and one color
+        frame per bulb: when that would exceed the budget it pulses every 2 or
+        4 beats instead.
         """
         s = self.settings
-        if not self._rotate_lit:
-            # Full brightness once (one multicast with a group); after that only colors move.
-            self._rotate_lit = True
-            out.extend(self._multicast([Command(ts, b, self._top(), None, 2, PRIO_BEAT) for b in range(s.bulbs)]))
         beats_per_s = 1e6 / self.beat_interval_us
+        frames_per_pulse = 1.5 * s.bulbs
         divisor = 1
-        while divisor < 8 and s.bulbs * beats_per_s / divisor > ROTATE_BUDGET_SHARE * self.budget_per_s:
+        while divisor < 8 and frames_per_pulse * beats_per_s / divisor > ROTATE_BUDGET_SHARE * self.budget_per_s:
             divisor *= 2
-        if self._beat_index % divisor:
+        if self._beat_in_bar % divisor:
             return
+        span = self.beat_interval_us * divisor
+        if 2 * divisor <= 4:
+            hit = (self._beat_in_bar // divisor) % 2 == 0  # hits on the bar's strong beats
+        else:
+            hit = self._rotate_pulse % 2 == 0
+        self._rotate_pulse += 1
+        loud = self._loud_norm(ts, ts + span)
+        peak = round(s.min_level + (self._top() - s.min_level) * (0.55 + 0.45 * (loud if loud is not None else 1.0)))
+        if hit:
+            attack = 0 if self.intensity >= 0.6 else 2
+            out.extend(self._multicast([Command(ts, b, peak, None, attack, PRIO_BEAT) for b in range(s.bulbs)]))
+            return
+        floor = max(s.min_level, round(peak * ROTATE_FLOOR))
+        out.extend(self._multicast([Command(ts, b, floor, None, _ds(0.9 * span), PRIO_BEAT) for b in range(s.bulbs)]))
         self._rotate_phase += ROTATE_STEP_BULBS
-        fade = _ds(ROTATE_FADE_SHARE * self.beat_interval_us * divisor)
+        fade = _ds(ROTATE_FADE_SHARE * 2 * span)
         for ring in self.rings():
             n = len(ring)
             colors = self._rotate_colors(n)
             for position, bulb in enumerate(ring):
                 color = gradient_loop(colors, (position - self._rotate_phase) / n)
-                out.append(Command(ts, bulb, None, color, fade, PRIO_BEAT))
+                out.append(Command(ts, bulb, None, color, fade, PRIO_COLOR))
 
     def _reactive(self, horizon: int, out: list[Command]) -> None:
         """Round-robin per-bulb levels from one frequency band each."""

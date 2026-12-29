@@ -318,38 +318,48 @@ def _rgb_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
     return sum((x - y) ** 2 for x, y in zip(a, b, strict=True)) ** 0.5
 
 
-def test_rotate_glides_a_gradient_round_each_level() -> None:
-    engine = EffectEngine(EngineSettings(bulbs=8, layout=SPUTNIK), Mode.ROTATE)
-    engine.budget_per_s = 20
+def _rotate_run(bpm: float, budget: float, bulbs: int = 8, db: float = -10.0, beats: int = 17):
+    layout = SPUTNIK if bulbs == 8 else None
+    engine = EffectEngine(EngineSettings(bulbs=bulbs, layout=layout, min_level=10), Mode.ROTATE)
+    engine.budget_per_s = budget
     engine.set_palette([(255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 0)])
-    beats = feed_beats(engine, 1_000_000, 9)  # 120 BPM: 8 bulbs x 2 steps/s = 16 <= 0.85 x 20
-    sent = run(engine, 0, 6_000_000)
+    interval = int(60e6 / bpm)
+    stamps = feed_beats(engine, 1_000_000, beats, interval=interval)
+    for ts in range(0, stamps[-1] + interval, 66_667):
+        engine.add_loudness(ts, round((db + 60) * 65535 / 60))
+    return engine, stamps, run(engine, 0, stamps[-1] + interval)
+
+
+def test_rotate_hits_on_the_beat_and_glides_colors_between() -> None:
+    _, beats, sent = _rotate_run(bpm=100, budget=30)  # 12 frames/pulse x 1.67/s = 20 <= 0.85 x 30
+    levels: dict[int, set[int]] = {}
     colors: dict[int, dict[int, tuple[int, int, int]]] = {}
-    fades = set()
     for _, c in sent:
+        if c.level is not None:
+            levels.setdefault(c.effect_us, set()).add(c.level)
         if c.rgb is not None:
             colors.setdefault(c.effect_us, {})[c.target] = c.rgb
-            fades.add(c.transition_ds)
-    steps = [colors[b] for b in beats if b in colors]
-    assert len(steps) == len(beats)  # a step on every beat
-    assert fades == {round(0.9 * 500_000 / 100_000)}  # each step fades over the time to the next
+    assert sorted(levels) == beats  # brightness on every beat
+    hits = [max(levels[b]) for b in beats[0::2]]
+    rests = [max(levels[b]) for b in beats[1::2]]
+    assert min(hits) > 2 * max(rests)  # hit, release, hit...: it pulses
+    assert sorted(colors) == beats[1::2]  # colors move on the release beats
     full_switch = _rgb_distance((255, 0, 0), (0, 0, 255))
-    for step in steps:
-        for ring in ([0, 1, 2, 3], [4, 5, 6, 7]):
-            for pos, bulb in enumerate(ring):
-                # Neighbours are shades of each other, not different colors.
-                assert _rgb_distance(step[bulb], step[ring[(pos + 1) % 4]]) < 0.8 * full_switch
+    steps = [colors[b] for b in sorted(colors)]
     for before, after in itertools.pairwise(steps):
-        # Each step changes a bulb only a little...
-        assert all(_rgb_distance(before[b], after[b]) < 0.5 * full_switch for b in range(8))
-    for before, after in zip(steps, steps[2:], strict=False):
-        # ...and two steps move the whole pattern on by one bulb.
-        for ring in ([0, 1, 2, 3], [4, 5, 6, 7]):
-            for pos, bulb in enumerate(ring):
-                assert _rgb_distance(after[ring[(pos + 1) % 4]], before[bulb]) <= 2
+        assert all(_rgb_distance(before[b], after[b]) < 0.5 * full_switch for b in range(8))  # a glide
     assert steps[0][0] == steps[0][4]  # the levels turn together
-    levels = [c for _, c in sent if c.level is not None]
-    assert len(levels) == 8  # brightness set once, then only colors move
+
+
+def test_rotate_hits_follow_the_loudness_and_the_budget() -> None:
+    _, _, loud = _rotate_run(bpm=100, budget=30, db=-6)
+    _, _, quiet = _rotate_run(bpm=100, budget=30, db=-40)
+    assert max(c.level for _, c in loud if c.level) > max(c.level for _, c in quiet if c.level)
+    _, beats, tight = _rotate_run(bpm=120, budget=20)  # 12 x 2/s = 24 > 17: pulses every 2 beats
+    pulses = sorted({c.effect_us for _, c in tight if c.level is not None})
+    assert pulses == beats[0::2]
+    span_s = (beats[-1] - beats[0]) / 1e6
+    assert len([c for _, c in tight]) / span_s <= 20
 
 
 def test_gradient_blends_through_vivid_hues() -> None:
@@ -359,13 +369,3 @@ def test_gradient_blends_through_vivid_hues() -> None:
     assert gradient_loop([(255, 0, 0), (0, 0, 255)], 0.0) == (255, 0, 0)
     assert gradient_loop([(255, 0, 0), (0, 0, 255)], 0.5) == (0, 0, 255)
     assert gradient_loop([(255, 0, 0), (0, 0, 255)], 1.0) == (255, 0, 0)  # a loop
-
-
-def test_rotate_steps_less_often_when_it_would_exceed_the_budget() -> None:
-    engine = EffectEngine(EngineSettings(bulbs=16), Mode.ROTATE)
-    engine.budget_per_s = 20
-    beats = feed_beats(engine, 1_000_000, 16)  # 16 bulbs x 2 beats/s = 32 frames/s: every 2nd beat
-    sent = run(engine, 0, 9_000_000)
-    stepped = sorted({c.effect_us for _, c in sent if c.rgb is not None})
-    assert len(stepped) == len(beats) // 2
-    assert len([c for _, c in sent if c.rgb is not None]) / 8 <= 0.85 * 20
