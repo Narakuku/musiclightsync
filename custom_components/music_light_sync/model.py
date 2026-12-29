@@ -35,6 +35,9 @@ class Command:
     rgb: RGB | None
     transition_ds: int
     priority: int
+    # How late it may still be sent. A hit is pointless after the beat, but a slow
+    # color fade still looks right if it starts a little late.
+    stale_us: int = STALE_US
 
     @property
     def key(self) -> tuple[int, str]:

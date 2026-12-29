@@ -338,7 +338,8 @@ def test_rotate_hits_on_the_beat_and_glides_colors_between() -> None:
         if c.level is not None:
             levels.setdefault(c.effect_us, set()).add(c.level)
         if c.rgb is not None:
-            colors.setdefault(c.effect_us, {})[c.target] = c.rgb
+            pulse = max(b for b in beats if b <= c.effect_us)  # colors are spread through their pulse
+            colors.setdefault(pulse, {})[c.target] = c.rgb
     assert sorted(levels) == beats  # brightness on every beat
     hits = [max(levels[b]) for b in beats[0::2]]
     rests = [max(levels[b]) for b in beats[1::2]]
@@ -386,3 +387,35 @@ def test_gradient_blends_through_vivid_hues() -> None:
     assert gradient_loop([(255, 0, 0), (0, 0, 255)], 0.0) == (255, 0, 0)
     assert gradient_loop([(255, 0, 0), (0, 0, 255)], 0.5) == (0, 0, 255)
     assert gradient_loop([(255, 0, 0), (0, 0, 255)], 1.0) == (255, 0, 0)  # a loop
+
+
+def test_rotate_colors_reach_every_bulb_through_a_busy_mesh() -> None:
+    """Live, a third of the frames were dropped as late and one bulb kept its old color.
+
+    Through the real governor with the house's limits (6 frames in flight, 145 ms
+    round trip), every bulb must get every color step.
+    """
+    from custom_components.music_light_sync.governor import Governor  # noqa: PLC0415
+
+    engine, beats, _ = _rotate_run(bpm=115, budget=30, beats=1)
+    engine.reset()
+    engine.set_mode(Mode.ROTATE)
+    interval = int(60e6 / 115)
+    beats = feed_beats(engine, 1_000_000, 24, interval=interval)
+    governor = Governor(rate_max=30, max_inflight=6)
+    in_flight: list[int] = []
+    delivered = []
+    now = 0
+    while now <= beats[-1] + interval:
+        while in_flight and in_flight[0] <= now:
+            in_flight.pop(0)
+            governor.on_result(now / 1e6, 0.145, True)
+        governor.offer(engine.step(now, 70_000))
+        for cmd in governor.take(now / 1e6, now + 70_000):
+            delivered.append(cmd)
+            in_flight.append(now + 145_000)
+            in_flight.sort()
+        now += 20_000
+    released = len(beats[1::2])
+    colors = [c for c in delivered if c.rgb is not None]
+    assert len(colors) == 8 * released  # no bulb left behind

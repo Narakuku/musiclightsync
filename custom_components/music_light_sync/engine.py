@@ -67,6 +67,12 @@ ROTATE_FADE_SHARE = 0.9  # of the time to the next step
 # Between hits the bulbs rest at this share of the hit level, so the colors stay
 # visible while the brightness still breathes with the music.
 ROTATE_FLOOR = 0.35
+# Rotate's colors go out one by one through the release pulse, not all on the beat
+# (8 levels and 8 colors at once miss their window and leave a bulb behind), and a
+# color may start late: it is a slow fade.
+ROTATE_COLOR_DELAY_US = 60_000  # after the release, so its level frames go first
+ROTATE_COLOR_SPREAD = 0.5  # of the pulse, over which the color frames are spread
+ROTATE_COLOR_STALE_SHARE = 0.5  # of the fade: how late a color frame may still go out
 ROTATE_MIN_HUE_GAP = 0.08  # palette colors closer than this on the hue wheel count as one
 ROW_GAP = 0.1  # of the layout's height: bulbs closer than this in y are one ring (level)
 
@@ -651,16 +657,25 @@ class EffectEngine:
             out.extend(self._multicast([Command(ts, b, peak, None, attack, PRIO_BEAT) for b in range(s.bulbs)]))
             return
         floor = max(s.min_level, round(peak * ROTATE_FLOOR))
-        out.extend(self._multicast([Command(ts, b, floor, None, _ds(0.9 * span), PRIO_BEAT) for b in range(s.bulbs)]))
+        # A slow fade down: still fine if it starts a little late.
+        release = [Command(ts, b, floor, None, _ds(0.9 * span), PRIO_BEAT, span // 3) for b in range(s.bulbs)]
+        out.extend(self._multicast(release))
         self._rotate_phase += ROTATE_STEP_BULBS
-        fade = _ds(ROTATE_FADE_SHARE * 2 * span)
+        fade_us = ROTATE_FADE_SHARE * 2 * span
         colors = self._rotate_colors()
-        for ring in self.rings():
-            per_bulb = ROTATE_RING_SPREAD / len(ring)
-            for position, bulb in enumerate(ring):
-                # The shade at a bulb is the one its neighbour showed a step earlier: it travels round.
-                color = gradient_loop(colors, (position - self._rotate_phase) * per_bulb)
-                out.append(Command(ts, bulb, None, color, fade, PRIO_COLOR))
+        # Interleave the rings (position 0 of each, then 1, ...) and send the colors one
+        # at a time through the pulse: all at once, the last ones miss their window.
+        shades = sorted(
+            ((position, bulb, len(ring)) for ring in self.rings() for position, bulb in enumerate(ring)),
+            key=lambda shade: shade[0],
+        )
+        gap = ROTATE_COLOR_SPREAD * span / len(shades)
+        stale = round(ROTATE_COLOR_STALE_SHARE * fade_us)
+        for i, (position, bulb, ring_len) in enumerate(shades):
+            # The shade at a bulb is the one its neighbour showed a step earlier: it travels round.
+            color = gradient_loop(colors, (position - self._rotate_phase) * ROTATE_RING_SPREAD / ring_len)
+            at = ts + ROTATE_COLOR_DELAY_US + round(i * gap)
+            out.append(Command(at, bulb, None, color, _ds(max(100_000, fade_us - (at - ts))), PRIO_COLOR, stale))
 
     def _reactive(self, horizon: int, out: list[Command]) -> None:
         """Round-robin per-bulb levels from one frequency band each."""

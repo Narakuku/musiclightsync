@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from .engine import GROUP, STALE_US, Command
+from .engine import GROUP, Command
 
 # Hue bulbs on ZHA typically answer in 100-250 ms, and a burst of one frame
 # per bulb queues briefly, so judge the smoothed round trip, not single frames.
@@ -123,7 +123,7 @@ class Airtime:
         if self.bulbs:
             self.offer(
                 [
-                    Command(cmd.effect_us, bulb, cmd.level, cmd.rgb, cmd.transition_ds, cmd.priority)
+                    Command(cmd.effect_us, bulb, cmd.level, cmd.rgb, cmd.transition_ds, cmd.priority, cmd.stale_us)
                     for bulb in range(self.bulbs)
                 ]
             )
@@ -259,7 +259,7 @@ class Governor:
             for older in due[:-1]:
                 queue.remove(older)
                 self.stats.coalesced += 1
-            if latest.effect_us < horizon_us - STALE_US:
+            if latest.effect_us < horizon_us - latest.stale_us:
                 queue.remove(latest)
                 self.stats.dropped_stale += 1
             else:
@@ -307,7 +307,7 @@ class Governor:
         if self.bulbs:
             self.offer(
                 [
-                    Command(cmd.effect_us, bulb, cmd.level, cmd.rgb, cmd.transition_ds, cmd.priority)
+                    Command(cmd.effect_us, bulb, cmd.level, cmd.rgb, cmd.transition_ds, cmd.priority, cmd.stale_us)
                     for bulb in range(self.bulbs)
                 ]
             )
