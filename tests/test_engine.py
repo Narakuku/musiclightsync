@@ -346,9 +346,26 @@ def test_rotate_hits_on_the_beat_and_glides_colors_between() -> None:
     assert sorted(colors) == beats[1::2]  # colors move on the release beats
     full_switch = _rgb_distance((255, 0, 0), (0, 0, 255))
     steps = [colors[b] for b in sorted(colors)]
+    for step in steps:
+        for ring in ([0, 1, 2, 3], [4, 5, 6, 7]):
+            # A level shows close shades of one part of the color loop.
+            assert all(_rgb_distance(step[a], step[b]) < 0.45 * full_switch for a, b in itertools.pairwise(ring))
     for before, after in itertools.pairwise(steps):
-        assert all(_rgb_distance(before[b], after[b]) < 0.5 * full_switch for b in range(8))  # a glide
-    assert steps[0][0] == steps[0][4]  # the levels turn together
+        assert all(_rgb_distance(before[b], after[b]) < 0.3 * full_switch for b in range(8))  # a glide
+    for before, after in zip(steps, steps[2:], strict=False):
+        for ring in ([0, 1, 2, 3], [4, 5, 6, 7]):
+            for pos in range(3):  # two steps on, each shade has moved to the next bulb
+                assert _rgb_distance(after[ring[pos + 1]], before[ring[pos]]) <= 2
+    assert steps[0][0] == steps[0][4]  # the levels show the same band
+
+
+def test_rotate_travels_through_every_palette_color() -> None:
+    from custom_components.music_light_sync.palette import hue_of  # noqa: PLC0415
+
+    _, _, sent = _rotate_run(bpm=100, budget=30, beats=140)
+    hues = [hue_of(c.rgb) for _, c in sent if c.rgb is not None]
+    for color in [(255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 0)]:
+        assert any(min(abs(h - hue_of(color)), 1 - abs(h - hue_of(color))) < 0.03 for h in hues)
 
 
 def test_rotate_hits_follow_the_loudness_and_the_budget() -> None:

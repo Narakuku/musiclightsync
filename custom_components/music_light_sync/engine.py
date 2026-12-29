@@ -57,8 +57,11 @@ PHASE_GAIN = 0.3
 FLYWHEEL_US = 30_000_000
 AUDIBLE_DB = -45.0  # loudness above this counts as music playing
 ROTATE_BUDGET_SHARE = 0.85  # Rotate sends colors only, so it may use most of the budget
-# Rotate glides: the ring shows a gradient through a few palette colors, which
-# moves this fraction of a bulb per step and fades over the whole step.
+# Rotate glides: the palette's colors, in hue order, form a color loop. Each ring
+# shows a narrow band of it (neighbours are close shades), which travels round
+# the ring this fraction of a bulb per step, fading over the whole step; as it
+# travels, the band moves on through every color of the palette.
+ROTATE_RING_SPREAD = 0.25  # of the color loop shown across one ring
 ROTATE_STEP_BULBS = 0.5
 ROTATE_FADE_SHARE = 0.9  # of the time to the next step
 # Between hits the bulbs rest at this share of the hit level, so the colors stay
@@ -602,30 +605,26 @@ class EffectEngine:
         cy = statistics.fmean(p[1] for p in layout)
         return [sorted(range(s.bulbs), key=lambda i: math.atan2(layout[i][1] - cy, layout[i][0] - cx))]
 
-    def _rotate_colors(self, ring_size: int) -> list[RGB]:
-        """The palette colors the gradient runs through: distinct hues, about one per two bulbs.
-
-        With few colors per ring, neighbouring bulbs are close shades and every
-        step changes a bulb only a little.
-        """
-        count = max(2, min(4, ring_size // 2))
+    def _rotate_colors(self) -> list[RGB]:
+        """The color loop: the palette's distinct hues in hue order, so it runs smoothly round the wheel."""
         chosen: list[RGB] = []
         for color in self._palette:
             if all(hue_distance(hue_of(color), hue_of(c)) >= ROTATE_MIN_HUE_GAP for c in chosen):
                 chosen.append(color)
-            if len(chosen) == count:
-                break
-        return chosen if len(chosen) >= 2 else [*chosen, *self._palette[:2]][:2]
+        if len(chosen) < 2:
+            chosen = [*chosen, *self._palette[:2]][:2]
+        return sorted(chosen, key=hue_of)
 
     def _rotate(self, ts: int, out: list[Command]) -> None:
-        """A color gradient that glides round each ring while the brightness hits on the beat.
+        """Close shades travel round each ring while the brightness hits on the beat.
 
         Pulses alternate: a hit (every bulb up, instantly, as high as the music
         is loud) and a release (every bulb fades down to a floor that keeps the
         colors visible, while the gradient moves half a bulb on and fades over
         the next two pulses). In 4/4 the hits land on beats 1 and 3. Each ring
-        shows a loop through a few palette colors spread over its bulbs, so
-        neighbours are close shades; all rings turn together.
+        shows a narrow band of the palette's color loop, so neighbours are close
+        shades; the band travels round and on through every palette color. All
+        rings show the same band.
 
         A hit is one level frame per bulb, a release one level and one color
         frame per bulb: when that would exceed the budget it pulses every 2 or
@@ -655,11 +654,12 @@ class EffectEngine:
         out.extend(self._multicast([Command(ts, b, floor, None, _ds(0.9 * span), PRIO_BEAT) for b in range(s.bulbs)]))
         self._rotate_phase += ROTATE_STEP_BULBS
         fade = _ds(ROTATE_FADE_SHARE * 2 * span)
+        colors = self._rotate_colors()
         for ring in self.rings():
-            n = len(ring)
-            colors = self._rotate_colors(n)
+            per_bulb = ROTATE_RING_SPREAD / len(ring)
             for position, bulb in enumerate(ring):
-                color = gradient_loop(colors, (position - self._rotate_phase) / n)
+                # The shade at a bulb is the one its neighbour showed a step earlier: it travels round.
+                color = gradient_loop(colors, (position - self._rotate_phase) * per_bulb)
                 out.append(Command(ts, bulb, None, color, fade, PRIO_COLOR))
 
     def _reactive(self, horizon: int, out: list[Command]) -> None:
