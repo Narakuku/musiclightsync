@@ -50,6 +50,11 @@ PEAK_PERCENTILE = 0.6
 TEMPO_REFRESH_US = 1_000_000
 TEMPO_RELOCK_DIFF = 0.08  # a tempo this different is a new tempo, not drift
 PHASE_GAIN = 0.3
+# Through a passage with few clear onsets (a sustained chorus, a breakdown, a
+# fill) the grid keeps time at the last tempo, as a DJ would, as long as the
+# music is audible; only silence or this long without a confident tempo stops it.
+FLYWHEEL_US = 30_000_000
+AUDIBLE_DB = -45.0  # loudness above this counts as music playing
 
 DEFAULT_BEAT_US = 500_000  # 120 BPM until we know better
 MIN_BEAT_US = 230_000  # ~260 BPM
@@ -147,7 +152,7 @@ class EffectEngine:
         self._grid_period: int | None = None
         self._grid_anchor = 0
         self._grid_last: int | None = None  # last grid beat played
-        self._grid_hold_until = 0
+        self._grid_confident_us = 0  # when the tempo was last estimated with confidence
         self._tempo_checked_us: int | None = None
         self._band_agc = [_Agc() for _ in range(self.settings.bulbs)]
         self.choreo.reset()
@@ -349,13 +354,16 @@ class EffectEngine:
         if due:
             self._tempo_checked_us = horizon
             newest = self._tempo.newest_us
-            if newest is None or newest < horizon - PULSE_TIMEOUT_US:
-                self._unlock_grid()  # the music has no onsets: let it fall back to ambient
-                return
-            estimate = self._tempo.estimate(newest)
+            fresh = newest is not None and newest >= horizon - PULSE_TIMEOUT_US
+            estimate = self._tempo.estimate(newest) if fresh and newest is not None else None
             if estimate is None:
-                if self._grid_period is not None and horizon > self._grid_hold_until:
-                    self._unlock_grid()
+                keep = (
+                    self._grid_period is not None
+                    and horizon - self._grid_confident_us < FLYWHEEL_US
+                    and (fresh or self._audible(horizon))
+                )
+                if not keep:
+                    self._unlock_grid()  # silence, or no steady beat for a while: ambient or onsets
             else:
                 period, anchor = estimate
                 old = self._grid_period
@@ -364,7 +372,7 @@ class EffectEngine:
                 else:
                     self._grid_period = round(0.7 * old + 0.3 * period)
                 self._grid_anchor = anchor
-                self._grid_hold_until = horizon + PULSE_TIMEOUT_US
+                self._grid_confident_us = horizon
                 self._grid.clear()  # re-plan the beats not played yet
         period = self._grid_period
         if period is None:
@@ -380,6 +388,11 @@ class EffectEngine:
         while beat <= reach + 2 * period:
             self._grid.append(beat)
             beat += period
+
+    def _audible(self, horizon: int) -> bool:
+        """Whether the music around now is above silence (from the loudness frames)."""
+        values = [v for ts, v in self._loudness if horizon - 2_000_000 <= ts <= horizon + 500_000]
+        return bool(values) and statistics.fmean(values) / DB_UNIT - 60 > AUDIBLE_DB
 
     @property
     def _downbeats(self) -> bool:

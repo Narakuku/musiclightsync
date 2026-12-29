@@ -200,6 +200,45 @@ def test_onsets_settle_into_a_steady_beat_grid() -> None:
     assert all(abs(((p - 1_000_000 + period / 2) % period) - period / 2) < 70_000 for p in late)
 
 
+def _steady(first: int, last: int, period: int = 500_000) -> list[tuple[int, int]]:
+    """Kicks every beat with weaker off-beats: easy to lock onto."""
+    peaks = []
+    ts = first
+    while ts < last:
+        peaks += [(ts, 180), (ts + period // 2, 40)]
+        ts += period
+    return peaks
+
+
+def _loudness(engine: EffectEngine, first: int, last: int, db: float) -> None:
+    for ts in range(first, last, 66_667):
+        engine.add_loudness(ts, round((db + 60) * 65535 / 60))
+
+
+def test_grid_keeps_time_through_a_passage_without_clear_onsets() -> None:
+    """A sustained chorus or breakdown (few transients, music still loud) must not drop to ambient."""
+    engine = EffectEngine(EngineSettings(bulbs=2), Mode.BREATHE)
+    engine.budget_per_s = 20
+    _loudness(engine, 0, 30_000_000, -12)
+    peaks = _steady(500_000, 10_000_000) + [(14_000_000, 90), (19_000_000, 60)] + _steady(24_000_000, 30_000_000)
+    sent = run_live(engine, 0, 30_000_000, peaks)
+    ambient = [c for t, c in sent if t > 9_000_000 and c.transition_ds == 80]
+    assert not ambient
+    held = [p for p in _pulses(sent) if 11_000_000 < p < 23_000_000]
+    assert held and all(abs((p - 500_000) % 500_000) < 1_000 or (p - 500_000) % 500_000 > 499_000 for p in held)
+    assert engine.beat_source == "tempo"
+
+
+def test_grid_stops_on_silence() -> None:
+    engine = EffectEngine(EngineSettings(bulbs=2), Mode.BREATHE)
+    engine.budget_per_s = 20
+    _loudness(engine, 0, 10_000_000, -12)
+    _loudness(engine, 10_000_000, 20_000_000, -70)
+    sent = run_live(engine, 0, 20_000_000, _steady(500_000, 10_000_000))
+    assert not [p for p in _pulses(sent) if p > 15_000_000]
+    assert engine.beat_source == "none"
+
+
 def test_music_assistants_beats_take_over_from_the_grid() -> None:
     engine = EffectEngine(EngineSettings(bulbs=2), Mode.BREATHE)
     engine.budget_per_s = 20
