@@ -547,3 +547,25 @@ async def test_off_bulb_recolor_failure_is_retried(hass: HomeAssistant, hass_sto
     assert len(attempts) == 2
     assert key not in hass_storage
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_onsets_are_moved_back_by_their_detection_delay(hass: HomeAssistant) -> None:
+    """Music Assistant stamps an onset at the end of its visualizer frame: half a frame late on average."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    entry = _entry(hass, _lights(hass), [])
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    controller = entry.runtime_data
+    controller._stream_active = True  # noqa: SLF001
+    received = []
+    with (
+        patch.object(type(controller.link), "time_synced", new=True),
+        patch.object(controller.link, "to_play_us", side_effect=lambda ts: ts),
+        patch.object(controller.engine, "add_peak", side_effect=lambda ts, s: received.append(ts)),
+    ):
+        frame = SimpleNamespace(
+            timestamp_us=10_000_000, is_downbeat=None, spectrum=None, loudness=None, peak_strength=150
+        )
+        controller.on_frames([frame])
+    assert received == [10_000_000 - 33_333]  # half of a 1/15 s visualizer frame
+    assert await hass.config_entries.async_unload(entry.entry_id)

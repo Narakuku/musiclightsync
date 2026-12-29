@@ -17,6 +17,7 @@ unit the Zigbee network budget is measured in.
 from __future__ import annotations
 
 import itertools
+import math
 import statistics
 from collections import deque
 from dataclasses import dataclass
@@ -55,6 +56,9 @@ PHASE_GAIN = 0.3
 # music is audible; only silence or this long without a confident tempo stops it.
 FLYWHEEL_US = 30_000_000
 AUDIBLE_DB = -45.0  # loudness above this counts as music playing
+ROTATE_BUDGET_SHARE = 0.85  # Rotate sends colors only, so it may use most of the budget
+ROTATE_TRANSITION_DS = 2  # a crisp step: the color moves on rather than smearing round
+ROW_GAP = 0.1  # of the layout's height: bulbs closer than this in y are one ring (level)
 
 DEFAULT_BEAT_US = 500_000  # 120 BPM until we know better
 MIN_BEAT_US = 230_000  # ~260 BPM
@@ -79,6 +83,7 @@ class Mode(StrEnum):
     BAR = "bar_color_shift"
     REACTIVE = "max_reactive"
     AMBIENT = "ambient_palette"
+    ROTATE = "rotate"
 
 
 @dataclass(slots=True)
@@ -171,6 +176,8 @@ class EffectEngine:
         self._slot_us: int | None = None
         self._slot_bulb = 0
         self._last_level: list[int | None] = [None] * self.settings.bulbs
+        self._rotate_step = 0
+        self._rotate_lit = False
         self.beat_source = "none"
 
     def set_mode(self, mode: Mode) -> None:
@@ -178,6 +185,7 @@ class EffectEngine:
         self.mode = mode
         self._slot_us = None
         self._slot_bulb = 0
+        self._rotate_lit = False
 
     def set_palette(self, colors: list[RGB]) -> None:
         """Replace the color palette (one entry per bulb or more)."""
@@ -411,6 +419,8 @@ class EffectEngine:
             self._bar(ts, bar_start, out)
         elif self.mode is Mode.REACTIVE:
             self._rolling_color(ts, bar_start, self.beat_interval_us, out)
+        elif self.mode is Mode.ROTATE:
+            self._rotate(ts, out)
 
     def _advance_bar(self, downbeat: bool) -> None:
         if self._downbeats and downbeat:
@@ -560,6 +570,56 @@ class EffectEngine:
         self._palette_shift += 1
         for bulb in range(s.bulbs):
             out.append(Command(ts, bulb, None, self._color(bulb + self._palette_shift), s.bar_transition_ds, PRIO_BEAT))
+
+    def rings(self) -> list[list[int]]:
+        """The bulbs as rings, each in order around it.
+
+        With a layout whose bulbs sit in rows (the levels of a chandelier, seen
+        from the side), each row is a ring ordered left to right. Otherwise all
+        bulbs are one ring, ordered by angle around their middle (seen from
+        above). Without a layout, one ring in the Lights order.
+        """
+        s = self.settings
+        layout = s.layout
+        if not layout or len(layout) != s.bulbs:
+            return [list(range(s.bulbs))]
+        ys = sorted(range(s.bulbs), key=lambda i: layout[i][1])
+        span = (layout[ys[-1]][1] - layout[ys[0]][1]) or 1.0
+        rows: list[list[int]] = [[ys[0]]]
+        for prev, cur in itertools.pairwise(ys):
+            if (layout[cur][1] - layout[prev][1]) / span > ROW_GAP:
+                rows.append([])
+            rows[-1].append(cur)
+        if len(rows) >= 2 and all(len(r) >= 2 for r in rows):
+            return [sorted(r, key=lambda i: layout[i][0]) for r in rows]
+        cx = statistics.fmean(p[0] for p in layout)
+        cy = statistics.fmean(p[1] for p in layout)
+        return [sorted(range(s.bulbs), key=lambda i: math.atan2(layout[i][1] - cy, layout[i][0] - cx))]
+
+    def _rotate(self, ts: int, out: list[Command]) -> None:
+        """Colors pass to the next bulb around each ring on the beat, like a spinning ball.
+
+        Every ring shows the same pattern (one palette color per position), so
+        the levels of a chandelier spin together. One color frame per bulb per
+        step: at a fast tempo or with many bulbs it steps every 2 or 4 beats.
+        """
+        s = self.settings
+        if not self._rotate_lit:
+            # Full brightness once (one multicast with a group); after that only colors move.
+            self._rotate_lit = True
+            out.extend(self._multicast([Command(ts, b, self._top(), None, 2, PRIO_BEAT) for b in range(s.bulbs)]))
+        beats_per_s = 1e6 / self.beat_interval_us
+        divisor = 1
+        while divisor < 8 and s.bulbs * beats_per_s / divisor > ROTATE_BUDGET_SHARE * self.budget_per_s:
+            divisor *= 2
+        if self._beat_index % divisor:
+            return
+        self._rotate_step += 1
+        for ring in self.rings():
+            n = len(ring)
+            for position, bulb in enumerate(ring):
+                color = self._color((position - self._rotate_step) % n)
+                out.append(Command(ts, bulb, None, color, ROTATE_TRANSITION_DS, PRIO_BEAT))
 
     def _reactive(self, horizon: int, out: list[Command]) -> None:
         """Round-robin per-bulb levels from one frequency band each."""

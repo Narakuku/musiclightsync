@@ -75,6 +75,7 @@ from .const import (
     SHOW_MIRRORED,
     TICK_S,
     VERSION,
+    VISUALIZER_RATE,
 )
 from .engine import GROUP, Command, EffectEngine, EngineSettings, Mode
 from .floorplan import room_positions
@@ -107,6 +108,9 @@ BULB_FAILS_TO_REST = 4  # consecutive failed frames before a bulb is rested
 BULB_REST_S = 60
 HANDBACK_RETRY_S = 60.0
 OFF_RECOLOR_DELAY_S = 1.5  # after the 1 s fade-out of a bulb that was off before the show
+# Music Assistant detects onsets once per visualizer frame and stamps them at the
+# frame's end, so an onset is reported on average half a frame after it happened.
+ONSET_DETECTION_DELAY_US = 1_000_000 // VISUALIZER_RATE // 2
 HANDBACK_MAX_RETRIES = 30  # half an hour of retries, then the record waits for the next show
 _LIGHT_ATTRS = ("brightness", "color_mode", "color_temp_kelvin", "xy_color", "hs_color", "effect")
 
@@ -635,7 +639,7 @@ class LightSyncController:
             elif frame.loudness is not None:
                 engine.add_loudness(ts, frame.loudness)
             elif frame.peak_strength is not None:
-                engine.add_peak(ts, frame.peak_strength)
+                engine.add_peak(ts - ONSET_DETECTION_DELAY_US, frame.peak_strength)
 
     @callback
     def on_color(self, color: SessionUpdateColor | None) -> None:

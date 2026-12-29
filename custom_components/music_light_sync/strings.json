@@ -112,7 +112,8 @@
           "beat_breathe": "Beat breathe",
           "bar_color_shift": "Bar color shift",
           "max_reactive": "Max reactive",
-          "ambient_palette": "Ambient palette"
+          "ambient_palette": "Ambient palette",
+          "rotate": "Rotate"
         }
       }
     },

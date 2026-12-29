@@ -301,3 +301,45 @@ def test_107_bpm_pulses_every_beat_at_default_budget() -> None:
     flashes = [c.effect_us for c in bulb0 if c.transition_ds == 0]
     assert flashes == [ts for i, ts in enumerate(beats) if i % 4 in (0, 2)]
     assert len(sent) / ((beats[-1] - beats[0]) / 1e6) <= 12
+
+
+SPUTNIK = [(x, y) for y in (0.12, 0.37) for x in (0.2, 0.4, 0.6, 0.8)]  # two levels of four
+
+
+def test_rings_follow_the_levels_of_the_layout() -> None:
+    engine = EffectEngine(EngineSettings(bulbs=8, layout=SPUTNIK), Mode.ROTATE)
+    assert engine.rings() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    ring = [(0.5, 0.1), (0.9, 0.5), (0.5, 0.9), (0.1, 0.5)]  # one ring seen from above
+    assert sorted(EffectEngine(EngineSettings(bulbs=4, layout=ring), Mode.ROTATE).rings()[0]) == [0, 1, 2, 3]
+    assert EffectEngine(EngineSettings(bulbs=3), Mode.ROTATE).rings() == [[0, 1, 2]]
+
+
+def test_rotate_passes_each_color_to_the_next_bulb_on_the_beat() -> None:
+    engine = EffectEngine(EngineSettings(bulbs=8, layout=SPUTNIK), Mode.ROTATE)
+    engine.budget_per_s = 20
+    engine.set_palette([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)])
+    beats = feed_beats(engine, 1_000_000, 8)  # 120 BPM: 8 bulbs x 2 steps/s = 16 <= 0.85 x 20
+    sent = run(engine, 0, 5_000_000)
+    colors = {}
+    for _, c in sent:
+        if c.rgb is not None:
+            colors.setdefault(c.effect_us, {})[c.target] = c.rgb
+    steps = [colors[b] for b in beats if b in colors]
+    assert len(steps) == len(beats)  # a step on every beat
+    for before, after in itertools.pairwise(steps):
+        for ring in ([0, 1, 2, 3], [4, 5, 6, 7]):
+            for pos, bulb in enumerate(ring):
+                assert after[ring[(pos + 1) % 4]] == before[bulb]  # moved one bulb on
+    assert steps[0][0] == steps[0][4]  # the levels spin together
+    levels = [c for _, c in sent if c.level is not None]
+    assert len(levels) == 8  # brightness set once, then only colors move
+
+
+def test_rotate_steps_less_often_when_it_would_exceed_the_budget() -> None:
+    engine = EffectEngine(EngineSettings(bulbs=16), Mode.ROTATE)
+    engine.budget_per_s = 20
+    beats = feed_beats(engine, 1_000_000, 16)  # 16 bulbs x 2 beats/s = 32 frames/s: every 2nd beat
+    sent = run(engine, 0, 9_000_000)
+    stepped = sorted({c.effect_us for _, c in sent if c.rgb is not None})
+    assert len(stepped) == len(beats) // 2
+    assert len([c for _, c in sent if c.rgb is not None]) / 8 <= 0.85 * 20
