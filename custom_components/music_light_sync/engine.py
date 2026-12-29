@@ -34,13 +34,22 @@ from .model import (  # noqa: F401 - re-exported for callers and tests
 )
 from .model import ds as _ds
 from .palette import FALLBACK_PALETTE, RGB
+from .tempo import OnsetTempo
 
 # Beats/peaks older than this no longer count as "music has a pulse".
 PULSE_TIMEOUT_US = 4_000_000
 PARTY_PREP_US = 250_000  # party plans beats this far ahead of their send time
 # Pseudo-beats derived from onsets never come closer together than this.
 MIN_PSEUDO_BEAT_US = 300_000
-PEAK_MIN_STRENGTH = 110  # of 255
+# Without a beat grid, an onset is a pulse when it is among the stronger ones of
+# the track so far (the 60th percentile of recent onsets), and at least this strong.
+PEAK_FLOOR_STRENGTH = 20  # of 255; the detector's strength 0 is already a 1.6x energy jump
+PEAK_PERCENTILE = 0.6
+# The beat grid from onsets: re-estimated this often, kept this long when the
+# estimate is unsure, and phase-corrected this much towards it per beat.
+TEMPO_REFRESH_US = 1_000_000
+TEMPO_RELOCK_DIFF = 0.08  # a tempo this different is a new tempo, not drift
+PHASE_GAIN = 0.3
 
 DEFAULT_BEAT_US = 500_000  # 120 BPM until we know better
 MIN_BEAT_US = 230_000  # ~260 BPM
@@ -118,6 +127,8 @@ class EffectEngine:
         self._loudness: deque[tuple[int, float]] = deque()
         self._spectrum: deque[tuple[int, list[float]]] = deque()
         self._beat_hist: deque[int] = deque(maxlen=12)
+        self._tempo = OnsetTempo()
+        self._grid: deque[int] = deque()
         self._loud_agc = _Agc()
         self._band_agc: list[_Agc] = []
         self.reset()
@@ -131,6 +142,13 @@ class EffectEngine:
         self._loudness.clear()
         self._spectrum.clear()
         self._beat_hist.clear()
+        self._tempo.reset()
+        self._grid.clear()
+        self._grid_period: int | None = None
+        self._grid_anchor = 0
+        self._grid_last: int | None = None  # last grid beat played
+        self._grid_hold_until = 0
+        self._tempo_checked_us: int | None = None
         self._band_agc = [_Agc() for _ in range(self.settings.bulbs)]
         self.choreo.reset()
         self._beat_index = 0
@@ -177,6 +195,7 @@ class EffectEngine:
         """Queue an energy onset (0-255)."""
         if len(self._peaks) < MAX_QUEUED_FRAMES:
             self._peaks.append((ts_us, strength))
+            self._tempo.add(ts_us, strength)
 
     def add_loudness(self, ts_us: int, value: int) -> None:
         """Queue an overall loudness frame (dB-scaled uint16)."""
@@ -192,7 +211,9 @@ class EffectEngine:
 
     @property
     def beat_interval_us(self) -> int:
-        """Median spacing of recent and upcoming beats."""
+        """Median spacing of recent and upcoming beats (the grid's period when following onsets)."""
+        if self._grid_period is not None and self.beat_source == "tempo":
+            return self._grid_period
         stamps = [*self._beat_hist, *(ts for ts, _ in itertools.islice(self._beats, 8))]
         diffs = [b - a for a, b in itertools.pairwise(stamps) if b > a]
         diffs = [d for d in diffs if MIN_BEAT_US <= d <= MAX_BEAT_US]
@@ -284,13 +305,25 @@ class EffectEngine:
             ts, downbeat = self._beats.popleft()
             self._beat_hist.append(ts)
             self._last_real_beat_us = ts
-            self._advance_bar(downbeat)
             self.beat_source = "beats"
+            self._advance_bar(downbeat)
             self._on_pulse(ts, horizon, out)
         beats_recent = self._last_real_beat_us is not None and horizon - self._last_real_beat_us < PULSE_TIMEOUT_US
+        # Music Assistant's beats always win; the grid from onsets only stands in for them.
+        if beats_recent or self._beats:
+            self._unlock_grid()
+        else:
+            self._plan_grid(horizon, reach)
+        while self._grid and self._grid[0] <= reach:
+            ts = self._grid.popleft()
+            self._grid_last = ts
+            self._beat_hist.append(ts)
+            self.beat_source = "tempo"
+            self._advance_bar(False)
+            self._on_pulse(ts, horizon, out)
         while self._peaks and self._peaks[0][0] <= horizon:
             ts, strength = self._peaks.popleft()
-            if beats_recent or self._beats or strength < PEAK_MIN_STRENGTH:
+            if beats_recent or self._beats or self._grid_period is not None or strength < self._onset_threshold(ts):
                 continue
             if self._last_pseudo_us is not None and ts - self._last_pseudo_us < MIN_PSEUDO_BEAT_US:
                 continue
@@ -299,6 +332,59 @@ class EffectEngine:
             self._advance_bar(False)
             self.beat_source = "onsets"
             self._on_pulse(ts, horizon, out)
+
+    def _onset_threshold(self, ts: int) -> float:
+        strengths = sorted(self._tempo.strengths(ts))
+        if len(strengths) < 4:
+            return PEAK_FLOOR_STRENGTH
+        return max(PEAK_FLOOR_STRENGTH, strengths[int(PEAK_PERCENTILE * (len(strengths) - 1))])
+
+    def _unlock_grid(self) -> None:
+        self._grid.clear()
+        self._grid_period = None
+
+    def _plan_grid(self, horizon: int, reach: int) -> None:
+        """Keep a steady beat grid from the onsets queued a little ahead of ``reach``."""
+        due = self._tempo_checked_us is None or horizon - self._tempo_checked_us >= TEMPO_REFRESH_US
+        if due:
+            self._tempo_checked_us = horizon
+            newest = self._tempo.newest_us
+            if newest is None or newest < horizon - PULSE_TIMEOUT_US:
+                self._unlock_grid()  # the music has no onsets: let it fall back to ambient
+                return
+            estimate = self._tempo.estimate(newest)
+            if estimate is None:
+                if self._grid_period is not None and horizon > self._grid_hold_until:
+                    self._unlock_grid()
+            else:
+                period, anchor = estimate
+                old = self._grid_period
+                if old is None or abs(period - old) > TEMPO_RELOCK_DIFF * old:
+                    self._grid_period = period
+                else:
+                    self._grid_period = round(0.7 * old + 0.3 * period)
+                self._grid_anchor = anchor
+                self._grid_hold_until = horizon + PULSE_TIMEOUT_US
+                self._grid.clear()  # re-plan the beats not played yet
+        period = self._grid_period
+        if period is None:
+            return
+        last = self._grid[-1] if self._grid else self._grid_last
+        if last is None or last < horizon - period:
+            # (Re)starting: the first grid beat from now on.
+            beat = self._grid_anchor + -(-(horizon - self._grid_anchor) // period) * period
+        else:
+            expected = last + period
+            aligned = self._grid_anchor + round((expected - self._grid_anchor) / period) * period
+            beat = expected + round(PHASE_GAIN * (aligned - expected))
+        while beat <= reach + 2 * period:
+            self._grid.append(beat)
+            beat += period
+
+    @property
+    def _downbeats(self) -> bool:
+        """Bars follow Music Assistant's downbeats (only while its beats drive the show)."""
+        return self.tracks_downbeats and self.beat_source == "beats"
 
     def _on_pulse(self, ts: int, horizon: int, out: list[Command]) -> None:
         if ts < horizon - STALE_US:
@@ -314,12 +400,12 @@ class EffectEngine:
             self._rolling_color(ts, bar_start, self.beat_interval_us, out)
 
     def _advance_bar(self, downbeat: bool) -> None:
-        if self.tracks_downbeats and downbeat:
+        if self._downbeats and downbeat:
             if self._beat_index > 0 and self._beat_in_bar > 0:
                 self._bar_len = self._beat_in_bar + 1  # learn the meter
             self._beat_in_bar = 0
         elif self._beat_index > 0:
-            self._beat_in_bar = (self._beat_in_bar + 1) % (64 if self.tracks_downbeats else 4)
+            self._beat_in_bar = (self._beat_in_bar + 1) % (64 if self._downbeats else 4)
         self._beat_index += 1
 
     def _has_pulse(self, horizon: int) -> bool:
@@ -337,13 +423,14 @@ class EffectEngine:
         so odd meters and tempo changes are handled; falls back to the tempo
         estimate when the queue is empty.
         """
-        bar_len = 64 if self.tracks_downbeats else 4
+        bar_len = 64 if self._downbeats else 4
         position = self._beat_in_bar
-        for next_ts, downbeat in self._beats:
-            position = 0 if (self.tracks_downbeats and downbeat) else (position + 1) % bar_len
+        upcoming = self._beats or [(t, False) for t in self._grid]
+        for next_ts, downbeat in upcoming:
+            position = 0 if (self._downbeats and downbeat) else (position + 1) % bar_len
             if position % divisor == 0:
                 return next_ts, position == 0
-        meter = self._bar_len if self.tracks_downbeats else 4
+        meter = self._bar_len if self._downbeats else 4
         return ts + self.beat_interval_us * divisor, (self._beat_in_bar + divisor) % meter == 0
 
     def _party(self, ts: int, bar_start: bool, out: list[Command]) -> None:
@@ -356,7 +443,7 @@ class EffectEngine:
             ts=ts,
             interval=max(MIN_BEAT_US, min(MAX_BEAT_US, next_ts - ts)) if next_ts > ts else interval,
             position=self._beat_in_bar,
-            bar_len=self._bar_len if self.tracks_downbeats else 4,
+            bar_len=self._bar_len if self._downbeats else 4,
             bar_start=bar_start,
             next_is_bar=next_is_bar,
             loudness_db=loudness_db,

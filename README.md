@@ -176,7 +176,7 @@ light.dinning_room_overhead_bulb_4: 22, 73
 - `select.<name>_effect`: picks the effect.
 - `number.<name>_latency_offset`: positive values fire the lights earlier.
 - `number.<name>_intensity`: how hard the effects hit, 10–100 %.
-- `sensor.<name>_status`: the connection and show state. Its attributes show `bpm`, `pulse_source` (beats, onsets or none), `frames_per_second`, `rate_limit`, `zigbee_rtt_ms`, `lead_ms`, frame counters and the current palette.
+- `sensor.<name>_status`: the connection and show state. Its attributes show `bpm`, `pulse_source` (beats, tempo, onsets or none), `frames_per_second`, `rate_limit`, `zigbee_rtt_ms`, `lead_ms`, frame counters and the current palette.
 
 ### Calibrating
 
@@ -195,7 +195,7 @@ Pick **Beat breathe** and play something with a clear kick drum. Watch whether t
 
 ## Limitations
 
-- Beat tracking comes from Music Assistant's analysis. The first play of a track may not be analyzed yet; the integration then falls back to onsets, and to ambient if there are none.
+- Beat tracking comes from Music Assistant's analysis (Smart Fades). Without it (not analyzed yet, or Smart Fades off because the Music Assistant host is too slow), the integration follows its own beat grid built from Music Assistant's onsets (`pulse_source: tempo`): the tempo from the intervals between onsets, the phase from where the strong ones land, corrected every second. It locks within a few seconds on music with a steady beat (tested 85–165 BPM; faster music may lock at half time), has no downbeats (bars are counted in 4), and follows onsets that are only detected once per visualizer frame, so it lands up to about 60 ms later than Music Assistant's beats: use **Latency offset** to compensate. Music Assistant's own beats take over as soon as they arrive. Without a steady beat it reacts to individual onsets, judged against the track's own onset strengths (`pulse_source: onsets`), and to ambient if there are none.
 - ZCL transitions use 0.1 s steps.
 - The native hi-res path gets album art only. There is no beat data, because the lights are not part of that stream.
 - On Zigbee2MQTT, acknowledgements depend on the text of Zigbee2MQTT's converter log lines ("Invoked …", "… failed"), which isn't a documented interface. Checked against Zigbee2MQTT 2.14.4 (zigbee-herdsman-converters 26.139.0, zigbee-herdsman 11.3.0). If a future version changes it while the settings above say it logs them, frames fail and a warning says the log format may have changed.

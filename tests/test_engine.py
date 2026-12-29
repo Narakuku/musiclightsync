@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import random
 
 from custom_components.music_light_sync.engine import (
     GROUP,
@@ -133,16 +134,83 @@ def test_reactive_stays_within_budget_and_follows_bands() -> None:
     assert all(level <= 60 for level in treble)  # silent band stays dim
 
 
-def test_onsets_drive_pulses_when_no_beats_arrive() -> None:
+def run_live(
+    engine: EffectEngine, start: int, end: int, peaks: list[tuple[int, int]], ahead: int = 600_000
+) -> list[tuple[int, Command]]:
+    """Like run(), but onsets arrive the way Music Assistant sends them: a little ahead of being heard."""
+    out: list[tuple[int, Command]] = []
+    pending = sorted(peaks)
+    now = start
+    while now <= end:
+        while pending and pending[0][0] <= now + ahead:
+            engine.add_peak(*pending.pop(0))
+        out.extend((now, cmd) for cmd in engine.step(now, LEAD))
+        now += 20_000
+    return out
+
+
+def _pulses(sent: list[tuple[int, Command]]) -> list[int]:
+    return sorted({c.effect_us for _, c in sent if c.level is not None and c.priority == PRIO_BEAT})
+
+
+def test_few_onsets_drive_pulses_when_no_beats_arrive() -> None:
+    """Too few onsets for a tempo: each strong enough onset is a pulse, as before."""
     engine = EffectEngine(EngineSettings(bulbs=2), Mode.BREATHE)
     engine.budget_per_s = 20
-    for i in range(10):
-        engine.add_peak(1_000_000 + i * 450_000, 200)
-        engine.add_peak(1_000_000 + i * 450_000 + 100_000, 200)  # too close: ignored
-    sent = run(engine, 0, 6_000_000)
-    pulses = sorted({c.effect_us for _, c in sent if c.level is not None and c.priority == PRIO_BEAT})
-    assert pulses == [1_000_000 + i * 450_000 for i in range(10)]
+    peaks = [(1_000_000, 200), (1_100_000, 200), (1_700_000, 200), (2_600_000, 200)]  # one too close
+    sent = run_live(engine, 0, 3_000_000, peaks)
+    assert _pulses(sent) == [1_000_000, 1_700_000, 2_600_000]
     assert engine.beat_source == "onsets"
+
+
+def test_weak_onsets_still_pulse_relative_to_the_track() -> None:
+    """Quiet, smooth music: strength is judged against the track's own onsets, not a fixed bar."""
+    engine = EffectEngine(EngineSettings(bulbs=2), Mode.BREATHE)
+    engine.budget_per_s = 20
+    peaks = [(1_000_000, 30), (1_200_000, 5), (1_900_000, 35), (2_100_000, 4), (2_700_000, 32), (2_900_000, 6)]
+    sent = run_live(engine, 0, 3_200_000, peaks)
+    assert _pulses(sent) == [1_000_000, 1_900_000, 2_700_000]
+
+
+def test_onsets_settle_into_a_steady_beat_grid() -> None:
+    """Without beats, regular onsets with misses, off-beats and frame jitter become an even grid."""
+    engine = EffectEngine(EngineSettings(bulbs=2), Mode.BREATHE)
+    engine.budget_per_s = 20
+    period = 468_750  # 128 BPM
+    frame = 66_667  # onsets are detected per visualizer frame (15 frames/s)
+    rng = random.Random(7)
+
+    def detected(ts: int) -> int:
+        return -(-(ts + rng.randint(-10_000, 10_000)) // frame) * frame
+
+    peaks = []
+    for i in range(40):
+        if i % 7 != 3:  # the detector misses some kicks
+            peaks.append((detected(1_000_000 + i * period), rng.randint(120, 200)))
+        if i % 2:
+            peaks.append((detected(1_000_000 + i * period + period // 2), rng.randint(20, 60)))  # off-beat hi-hat
+    sent = run_live(engine, 0, 20_000_000, peaks)
+    assert engine.beat_source == "tempo"
+    assert abs(engine.bpm - 128) < 2
+    late = [p for p in _pulses(sent) if p > 8_000_000]
+    gaps = [b - a for a, b in itertools.pairwise(late)]
+    # Even spacing (beat or a whole number of beats with Breathe's divisor), no jitter or misses copied.
+    assert all(abs(g / period - round(g / period)) < 0.06 for g in gaps)
+    # On the kicks, not the hi-hats.
+    assert all(abs(((p - 1_000_000 + period / 2) % period) - period / 2) < 70_000 for p in late)
+
+
+def test_music_assistants_beats_take_over_from_the_grid() -> None:
+    engine = EffectEngine(EngineSettings(bulbs=2), Mode.BREATHE)
+    engine.budget_per_s = 20
+    peaks = [(500_000 + i * 600_000, 150) for i in range(30)]
+    run_live(engine, 0, 8_000_000, peaks)
+    assert engine.beat_source == "tempo"
+    feed_beats(engine, 8_500_000, 16, interval=480_000)
+    sent = run_live(engine, 8_020_000, 15_000_000, [])
+    assert engine.beat_source == "beats"
+    assert _pulses(sent)[0] >= 8_500_000  # no grid beat in between
+    assert set(_pulses(sent)) <= {8_500_000 + i * 480_000 for i in range(16)}
 
 
 def test_ambient_is_gentle_and_cycles_palette() -> None:
