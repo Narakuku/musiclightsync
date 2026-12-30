@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from typing import Any
 
@@ -179,3 +180,29 @@ async def test_room_players_are_shown_once(house: FakeMusicAssistant) -> None:
     house.calls.clear()
     await players.async_reconcile()
     assert ("config/players/save", {"player_id": DINING, "values": {"hide_in_ui": False}}) not in house.calls
+
+
+async def test_music_assistant_loading_after_the_rooms_is_picked_up(house: FakeMusicAssistant) -> None:
+    """The room may start before the Music Assistant integration: keep retrying, then clear the error."""
+    from custom_components.music_light_sync import ma_groups  # noqa: PLC0415
+
+    available: dict[str, FakeMusicAssistant | None] = {"ma": None}
+    players = RoomPlayers(lambda: available["ma"], lambda: [Room(KITCHEN)], _none, _ignore)
+    _MANAGERS.append(players)
+    await players.async_reconcile()
+    assert players.last_error == "Music Assistant integration not loaded"
+    retry = players._pending  # noqa: SLF001
+    assert retry is not None and retry.when() - asyncio.get_running_loop().time() <= ma_groups.RETRY_NOT_LOADED_S
+    retry.cancel()
+    players._pending = None  # noqa: SLF001
+    available["ma"] = house
+    await players.async_reconcile()
+    assert players.last_error is None
+
+
+async def _none() -> None:
+    return None
+
+
+async def _ignore(_value: dict) -> None:
+    return None

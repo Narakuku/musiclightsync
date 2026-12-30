@@ -30,6 +30,7 @@ GROUP_PROVIDER = "sync_group"
 EVENTS = ("player_added", "player_removed", "player_config_updated")
 DEBOUNCE_S = 3.0
 RESYNC_EVERY_S = 600.0
+RETRY_NOT_LOADED_S = 30.0  # while the Music Assistant integration isn't loaded yet
 
 
 class MusicAssistantApi(Protocol):
@@ -142,11 +143,12 @@ class RoomPlayers:
 
     async def async_reconcile(self) -> None:
         async with self._lock:
-            api = self._connect()
-            if api is None:
-                self.last_error = "Music Assistant integration not loaded"
-                return
             try:
+                api = self._connect()
+                if api is None:
+                    # Retried below: the integration may load after the rooms (or come back).
+                    self.last_error = "Music Assistant integration not loaded"
+                    return
                 await self._reconcile(api)
                 self.last_error = None
             except Exception as err:  # noqa: BLE001 - try again on the next event or resync
@@ -154,7 +156,8 @@ class RoomPlayers:
                 _LOGGER.warning("Could not update the rooms' Music Assistant players: %s", self.last_error)
             finally:
                 if self._pending is None:
-                    self._pending = asyncio.get_running_loop().call_later(RESYNC_EVERY_S, self._run)
+                    delay = RETRY_NOT_LOADED_S if self._api is None else RESYNC_EVERY_S
+                    self._pending = asyncio.get_running_loop().call_later(delay, self._run)
 
     async def _reconcile(self, api: MusicAssistantApi) -> None:
         configs: list[dict[str, Any]] = await api.command("config/players", include_values=True)
