@@ -109,6 +109,29 @@ Expect 50–150 ms of jitter: Zigbee carries only 10–20 frames/s before the re
 | Pause during a show | Other automations that would fight the show. |
 | Restore after | 10 s |
 
+### Manual layout example
+
+One line per bulb: `x, y`, from 0–100 across and down, as seen from above. Start a line with the bulb's name, entity id or number in the *Lights* list to tie it to a bulb. Lines without one fill the remaining bulbs in *Lights* order.
+
+Dining room, four bulbs in a square, by entity id:
+
+```
+light.dinning_room_overhead_bulb_1: 22, 29
+light.dinning_room_overhead_bulb_2: 76, 29
+light.dinning_room_overhead_bulb_3: 76, 72
+light.dinning_room_overhead_bulb_4: 22, 73
+```
+
+Kitchen, five bulbs in *Lights* order (1 top center, 2 left upper, 3 right middle, 4 left lower, 5 right bottom):
+
+```
+43, 13
+22, 36
+62, 48
+23, 65
+63, 81
+```
+
 ## Entities
 
 - `switch.<name>_sync`: arms the integration; off ends a show and restores the lights.
