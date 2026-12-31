@@ -389,16 +389,16 @@ async def test_config_flow_finds_zigbee2mqtt_lights_and_records_the_instance(
         if isinstance(k.description, dict) and "suggested_value" in k.description
     }
     assert suggested[CONF_LIGHTS] == sorted(lights)
-    with patch(
-        "custom_components.music_light_sync.config_flow.async_find_base_topics",
-        AsyncMock(return_value=["zigbee2mqtt"]),
+    with (
+        patch(
+            "custom_components.music_light_sync.config_flow.async_find_base_topics",
+            AsyncMock(return_value=["zigbee2mqtt"]),
+        ),
+        patch("custom_components.music_light_sync.async_setup_entry", return_value=True),
     ):
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_NAME: "Music Sync - Attic", CONF_LIGHTS: lights}
         )
-    assert result["step_id"] == "unsupported"  # KAJPLATS isn't one of the tested bulbs
-    with patch("custom_components.music_light_sync.async_setup_entry", return_value=True):
-        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_Z2M_BASE_TOPIC] == "zigbee2mqtt"
 

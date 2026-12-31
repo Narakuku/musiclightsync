@@ -61,6 +61,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     "LCA005": "Philips Hue White and Color Ambiance A19 (562785)",
     "9290022266": "Philips Hue White and Color Ambiance A19 (590851)",
     "3RCB01057Z": "Third Reality color bulb",
+    "KAJPLATS_CWS": "IKEA KAJPLATS color/white spectrum bulb",
 }
 THIRD_REALITY = "third reality"
 SEND_TIMEOUT_S = 3.0

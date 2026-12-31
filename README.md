@@ -1,6 +1,6 @@
 # Music Light Sync
 
-Home Assistant integration that syncs **Zigbee color bulbs** (on **ZHA** or **Zigbee2MQTT**) to whatever **Music Assistant** is playing. It needs no Hue bridge, no sync box, and no Wi-Fi bulbs.
+Home Assistant integration that syncs **Zigbee color bulbs** (on **ZHA** or **Zigbee2MQTT**) to whatever **Music Assistant** is playing. No Hue bridge, sync box or Wi-Fi bulbs needed.
 
 ```
 Tidal ─► Music Assistant ──(audio, AirPlay 2)──► Bluesound Node ─► amp ─► speakers
@@ -12,176 +12,128 @@ Tidal ─► Music Assistant ──(audio, AirPlay 2)──► Bluesound Node �
      Music Light Sync (this) ─► effect engine ─► Zigbee governor ─► ZHA or Zigbee2MQTT ─► bulbs
 ```
 
-Music Assistant already analyzes the audio it decodes. This integration connects to Music Assistant's Sendspin server (port 8927) as a **visualizer** player and receives that analysis. Every beat arrives ahead of the audio, so each Zigbee frame is sent early by the measured mesh delay and the change lands on the beat. Home Assistant never receives any audio.
-
-## What to expect
-
-Each **Music Light Sync** entry is one room: its own bulbs, layout, settings, and its own player in Music Assistant, named like the entry ("Music Sync - Dining Room"). Add rooms with **Add entry** on the integration page; each one shows up there with its device, **Music Sync - <Room>**, placed in the room's area.
-
-Rooms work together:
-
-- **Choosing rooms each time.** Group a room's light player with a speaker in Music Assistant: select the speaker (e.g. **Living Room**), open its group control and tick **Music Sync - Kitchen Lights** (and/or **Music Sync - Dining Room**). Play to the speaker; the ticked rooms light up. Untick to stop. From an automation, `media_player.join` on the speaker's Music Assistant entity with the light players as `group_members` does the same. Start from the speaker so it leads the group. (0.3.1–0.3.3 made a fixed **<speaker> - Light sync** player per speaker; 0.3.4 removes them.)
-- **Show with other rooms** (per room, when rooms play in the same group):
-  - **House-wide:** the house-wide rooms draw one show across all their bulbs, placed by the floor plan, so a chase or wave runs from the kitchen into the dining room. It needs every bulb of those rooms pinned on the floor plan; a room that isn't fully pinned plays the shared show on its own bulbs instead. It is also the lightest on Zigbee: one show's hits instead of one per room, never more than six bulbs hit at the same instant (drops aside, which go out as one multicast per room).
-  - **Mirrored** (default): same section, color pair, rhythm, rate and look length, changing on the same beat, each room on its own bulbs.
-  - **Independent:** the room's own show, even when grouped.
-  - Shared shows count steps from the shared song, so a room that joins mid-song plays the same step of a chase as the rooms already playing.
-- **One Zigbee budget per network.** Rooms on the same coordinator (ZHA, or one Zigbee2MQTT instance) share its frame budget: two rooms playing get half each, not double.
-
-- **Party (lighting designer)** (default): runs the room the way a lighting operator would, following the club lighting rules below.
-  - **Song structure.** It reads the track's loudness bar by bar and follows the story: *warm-up* → *groove* → *build* → *drop* → *peak* → *breakdown* → *outro*.
-    - Builds use one cool tone, dim and slow (a steady rise over 6 bars; songs with only a few dB between verse and chorus stay in groove).
-    - A drop is an instant white hit on every bulb, with the biggest jump around the color wheel into the peak colors.
-    - The last 20 seconds of a track return slowly to amber and warm white.
-  - **Groupings** come from your room's layout:
-    - all bulbs together;
-    - solos;
-    - pairs (in the kitchen: left column, right column, top alone, i.e. 2 + 2 + 1);
-    - 1 + 4 and 2 + 3 splits (left/right, top/bottom, diagonal);
-    - 3-way splits like 2 + 2 + 1 or 1 + 1 + 3;
-    - a center bulb against the rest.
-  - **Rhythms:** unison, call and response, canon (groups take turns), hold and play (one group holds while the others hit), chase, comet, bounce, sparkle, wave, swell, spotlight, build-up (2, then 3, 4, 5 bulbs join) and impact.
-  - **Look changes** happen every 1–4 bars, always on a bar line, never the same look twice in a row.
-  - **Sections repeat within a song.** The second drop, build or breakdown of a song plays the same color pair and the same looks, in the same order, as the first one did (unless that would repeat the look or pair just played). A new song starts with fresh patterns.
-  - **Two-color rule:** one color pair per section (a single tone in a build); the pair changes between sections and leans toward the album art's hues. Moods:
-    - moody: deep blue, purple, violet;
-    - euphoric: cyan, magenta, green;
-    - high energy: red, amber;
-    - outro: amber, warm white.
-  - **White** is reserved for drops.
-- **Beat breathe:** the bulbs flash on beats 1 and 3, then fade before the next flash. Use it to calibrate the latency.
-- **Bar color shift:** every bulb changes palette color on each bar. With a ZHA group this takes one multicast frame per bar.
-- **Max reactive:** each bulb follows its own frequency band, bass on the first bulb.
-- **Ambient palette:** album-art colors drift slowly. This works without beat analysis.
-- **Rotate:** close shades of the palette travel round each level of the light (from the layout's rows) and slowly move on through every color, while the brightness hits on beats 1 and 3. To pulse on every beat with 8 bulbs, raise **Zigbee frame budget** to 30.
-
-### Lighting rules built in
-
-| Rule | How it's enforced |
-|---|---|
-| Strobe 1–13 Hz, never 15–20 Hz | At most 10 hits per second in a room and 8 per bulb. In practice it stays at or below 6 per second up to 174 BPM. |
-| Sync to BPM | Every hit lands on a beat or an eighth note. Builds move at half time or bar rate, drops and peaks on the beat or eighth. |
-| Low ambient, high contrast | Floors of 2–8 % between hits (20 % in the outro); peaks up to 100 % in drops and peaks. |
-| Smooth dimming | Fades are done by the bulb itself (ZCL transitions). Only drops and peaks at full intensity use instant rises. |
-| Two colors per cue, white for impact | One pair per section, a single tone in builds, white only on drops. |
-| Progressive color storytelling | Cool and dark in builds, warm and high-contrast at the drop, back to amber in the outro. |
-
-### Volume and intensity
-
-- **Following the volume.** The lights soften when you turn the music down. Volume is read from the speaker the room is grouped with (from Music Assistant; the status sensor's `following_speaker` attribute names it) and compared with the loudest setting used recently, not with a fixed number. A Node at 4 % into a loud amp counts as party volume; turning it down to half of that makes every rise take at least 0.3 s, with no flashes, and roughly halves the brightness swing. HA can't see the amplifier's own knob.
-- **The Intensity control** (`number.<name>_intensity`, 10–100 %) caps the swing outright. Use about 40 % for dinner (gentle, no hard flashes below 60 %) and 100 % for a party.
-
-Timing jitter is about 50–150 ms. Zigbee allows only 10–20 frames per second before the rest of the house suffers, so this cannot match a Hue Sync Box's 25 Hz strobing.
+Music Assistant already analyzes the audio it decodes. This integration joins its Sendspin server (port 8927) as a **visualizer** player and receives that analysis ahead of the audio, so each Zigbee frame is sent early by the measured mesh delay and lands on the beat. Home Assistant never receives any audio.
 
 ## Requirements
 
-- Home Assistant 2026.10 or later with ZHA or Zigbee2MQTT (2.14 or later, through Home Assistant's MQTT integration), and the Music Assistant integration (used to read the speaker's volume and track timing).
-- Music Assistant 2.10.7 or later. It provides the Sendspin visualizer and color roles, and beat analysis through Smart Fades.
-- Color bulbs on ZHA or Zigbee2MQTT. A room's bulbs must all be on ZHA, or all on the same Zigbee2MQTT instance. Built and tested (on ZHA) for:
+- Home Assistant 2026.10 or later, with the Music Assistant integration (for the speaker's volume and track timing).
+- Music Assistant 2.10.7 or later (Sendspin visualizer, color roles, beat analysis through Smart Fades).
+- ZHA, or Zigbee2MQTT 2.14 or later through Home Assistant's MQTT integration. A room's bulbs must all be on ZHA, or all on the same Zigbee2MQTT instance.
+- Color bulbs. Tested with:
 
-  | Bulb | Home Assistant model | Color sent as |
-  |---|---|---|
-  | Philips Hue White and Color Ambiance BR30 (R578096-4) | LCB002 | CIE xy |
-  | Philips Hue White and Color Ambiance A19 (562785) | LCA005 | CIE xy |
-  | Philips Hue White and Color Ambiance A19 (590851) | 9290022266 | CIE xy |
-  | Third Reality color bulb | 3RCB01057Z | hue/saturation |
+  | Bulb | Model | Stack | Color sent as |
+  |---|---|---|---|
+  | Philips Hue White and Color Ambiance BR30 (R578096-4) | LCB002 | ZHA | CIE xy |
+  | Philips Hue White and Color Ambiance A19 (562785) | LCA005 | ZHA | CIE xy |
+  | Philips Hue White and Color Ambiance A19 (590851) | 9290022266 | ZHA | CIE xy |
+  | Third Reality color bulb | 3RCB01057Z | ZHA | hue/saturation |
+  | IKEA KAJPLATS bulb, color/white spectrum | KAJPLATS_CWS | Zigbee2MQTT | CIE xy |
 
-  Any other ZHA or Zigbee2MQTT color light can be added after a warning.
+  KAJPLATS bulbs are Matter over Thread out of the box, so they must first be switched to their hidden Zigbee mode by power cycling them 12 times, then paired with Zigbee2MQTT. They were tested in Zigbee mode only, not over Matter.
 
-## Install (HACS)
+  Other ZHA or Zigbee2MQTT color lights can be added after a warning.
 
-1. In HACS, open the three-dot menu, choose **Custom repositories**, add this repository's URL, and set the category to **Integration**.
-2. Install **Music Light Sync** and restart Home Assistant.
-3. Go to **Settings → Devices & services → Add integration → Music Light Sync** (later rooms: **Add entry** on the integration's page):
-   - **Room**: the area, e.g. Dining Room. **Host** / **Port** (first room only): pre-filled from your Music Assistant integration, `8927`. A room can have one entry.
-   - Next step, pre-filled from the room: **Name** `Music Sync - <Room>` (the entry and the room's player in Music Assistant) and **Lights**, every ZHA and Zigbee2MQTT color light in that area. Remove or add lights as needed; a light group helper is expanded in member order. Select a Zigbee2MQTT group's bulbs, not the group's own light.
-4. To change a room's area, name or lights later: the room's **⋮ → Reconfigure**. It keeps its Music Assistant player.
+## Install
 
-## One-time setup in Music Assistant
+1. In HACS, open **⋮ → Custom repositories**, add this repository as an **Integration**, install **Music Light Sync** and restart Home Assistant.
+2. **Settings → Devices & services → Add integration → Music Light Sync**. Each entry is one room:
+   - **Room**: the area. **Host** / **Port** (first room only) are pre-filled from Music Assistant.
+   - **Name** (`Music Sync - <Room>`, also the room's Music Assistant player) and **Lights**, pre-filled with the area's color lights. A light group helper is expanded in member order; for a Zigbee2MQTT group, pick its bulbs, not the group light.
+3. Add more rooms with **Add entry**; change a room later with **⋮ → Reconfigure** (it keeps its player).
+4. In Music Assistant, open **Settings → Players**. If the room's Status sensor reads *Waiting for approval in Music Assistant*, approve its player with the one-click allow option. The player only has visualizer and color roles: no microphone, no audio output.
 
-1. **Each room's player** (e.g. **Music Sync - Dining Room**) appears under **Settings → Players**. Music Assistant hides visualizer players by default; the integration shows each room's player once (hide it again and it stays hidden). If the room's Status sensor reads *Waiting for approval in Music Assistant*, open the player and approve it with the one-click allow option rather than pairing; if it reads *Idle*, it is already connected and there is nothing to approve. Allowing it exposes nothing on the Home Assistant side, because the client only has the visualizer and color roles: no microphone and no audio output.
-2. **Check the Node can join Sendspin groups.** Open the **Living Room** (Node) player and confirm AirPlay is listed among its protocols. Music Assistant uses AirPlay 2 to keep the Node in sync with Sendspin members.
+Nothing needs to be set up in Zigbee2MQTT. A show sends many frames, so `advanced: log_level: warning` there keeps its log quiet.
 
-## Daily use: two paths
+## Daily use
 
-| Path | How | Audio to the Node | Lights |
+Group a speaker with the rooms' light players in Music Assistant (open the speaker's group control and tick e.g. **Music Sync - Kitchen**), then play to the speaker. From an automation, `media_player.join` on the speaker with the light players as `group_members` does the same. Untick to stop.
+
+| Path | How | Audio | Lights |
 |---|---|---|---|
-| **Synced** | Group **Living Room** with the rooms' light players (e.g. **Music Sync - Kitchen Lights**) and play to **Living Room** | AirPlay 2, capped at 24-bit/48 kHz | All effects, beat-accurate |
-| **Native hi-res** | Play to **Living Room** alone | Native BluOS, full Tidal resolution | Off: the room's lights are left alone |
+| **Synced** | Speaker grouped with light players | AirPlay 2, up to 24-bit/48 kHz | Beat-accurate effects |
+| **Native hi-res** | Speaker alone | Full resolution | Left alone |
 
-The **Sync** switch arms the integration. While it is on and Music Assistant streams to the group:
+With the **Sync** switch on, a show:
 
-1. The bulbs' current state and the list of paused entities are written to `.storage`.
-2. The entities you chose to pause are turned off, and the bulbs switch on in palette colors.
-3. When the music has been stopped for longer than *Restore after* (default 10 s), the bulbs return to exactly their pre-show state and the paused entities turn back on.
-   - A bulb that was on gets its brightness and color temperature (or color) back.
-   - A bulb that was off is turned off again and then gets its own color temperature (or color) back while it stays off, using the ZCL "execute if off" option, so the next time it comes on (from Home Assistant or a wall switch) it isn't in the show's last color. Home Assistant doesn't show an off bulb's color temperature, so it is read from the bulb itself when the show starts.
+1. records the bulbs' state and the entities to pause in `.storage`;
+2. pauses those entities and switches the bulbs on in palette colors;
+3. once the music has stopped for *Restore after* (10 s), puts every bulb back exactly as it was and resumes the paused entities. A bulb that was off also gets its own color back while staying off (ZCL "execute if off"), so it doesn't come on later in the show's last color.
 
-If Home Assistant stops, the integration hands back first. If it crashes or loses power mid-show, the hand-back runs at the next start. An unavailable bulb stays recorded and is retried every minute.
+If Home Assistant stops, the lights are handed back first; after a crash or power loss, at the next start. Unavailable bulbs are retried every minute.
+
+## Effects
+
+- **Party** (default), a lighting designer following club rules:
+  - **Song structure** from loudness, bar by bar: *warm-up* → *groove* → *build* → *drop* → *peak* → *breakdown* → *outro*. Builds are one cool tone, dim and slow; a drop is an instant white hit with the biggest jump in color; the last 20 s fade back to amber and warm white.
+  - **Groupings** from the room's layout: all, solos, pairs, 2-, 3- and center-vs-rest splits.
+  - **Rhythms:** unison, call and response, canon, hold and play, chase, comet, bounce, sparkle, wave, swell, spotlight, build-up and impact. Looks change every 1–4 bars on a bar line, never the same twice in a row.
+  - **Sections repeat within a song:** a second drop, build or breakdown replays the first one's colors and looks.
+  - **Two colors per section**, leaning toward the album art (moody: blue, purple, violet; euphoric: cyan, magenta, green; high energy: red, amber; outro: amber, warm white). White is only for drops.
+- **Beat breathe:** flashes on beats 1 and 3. Use it to calibrate latency.
+- **Bar color shift:** every bulb changes palette color each bar.
+- **Max reactive:** each bulb follows a frequency band, bass first.
+- **Ambient palette:** album-art colors drift slowly; works without beat analysis.
+- **Rotate:** palette shades travel round each row of the layout while brightness hits on beats 1 and 3. For every beat with 8 bulbs, raise the frame budget to 30.
+
+| Lighting rule | How |
+|---|---|
+| Strobe 1–13 Hz, never 15–20 Hz | At most 10 hits/s per room, 8 per bulb |
+| Sync to BPM | Hits land on beats or eighth notes |
+| Low ambient, high contrast | 2–8 % floors between hits, up to 100 % in drops |
+| Smooth dimming | Fades run in the bulb (ZCL transitions) |
+
+**Volume and intensity.** The lights soften when the music is turned down, relative to the loudest recent volume of the speaker they follow (`following_speaker`). At half that volume there are no flashes and the swing roughly halves. **Intensity** (10–100 %) caps the swing: about 40 % for dinner, 100 % for a party.
+
+**Several rooms** in one group share a show, per room's *When this room plays with other rooms* option:
+- **Mirrored** (default): same section, colors and rhythm on the same beat, each room on its own bulbs.
+- **House-wide:** one show across every room's bulbs from the floor plan, so a chase runs from room to room. Needs every bulb pinned; it also uses the fewest frames.
+- **Independent:** the room's own show.
+
+A room joining mid-song picks up the same step. Rooms on one coordinator (ZHA, or one Zigbee2MQTT instance) share its frame budget.
+
+Expect 50–150 ms of jitter: Zigbee carries only 10–20 frames/s before the rest of the house suffers, so this can't match a Hue Sync Box's 25 Hz strobing.
 
 ## Options (Configure)
 
-| Option | Recommendation |
+| Option | Default and notes |
 |---|---|
-| Bulb positions from | **Floor plan**: each bulb where it is pinned on the floor plan dashboard (`floorplan-positions`), re-read whenever the plan is saved. **Manual**: the layout text below. A new room starts on the floor plan when every bulb is pinned, otherwise on Manual; a Manual room switches to the floor plan by itself as soon as its last bulb is pinned. A pin made while the bulb's device was in another area doesn't count. The status sensor shows `layout` (floor plan / manual / row) and `unpinned_bulbs`. |
-| Bulb layout (manual) | Used with Manual. Where each bulb is in the room: one `x, y` line per bulb, 0–100 across and down as seen from above. Start a line with the bulb's name (`Kitchen bulb 1: 22, 29`), entity id (`light.x: 22, 29`) or number in the *Lights* list (`3: 76, 72`); lines without either fill the remaining bulbs in *Lights* order. Party mode builds its pairs, splits and chase paths from it. Without a layout the bulbs are treated as a row. The kitchen is below. |
-| Zigbee group | Recommended. In ZHA or Zigbee2MQTT, create a group with exactly this room's bulbs and pick it here. Whole-room changes (a drop's white flash) then take one multicast frame instead of one per bulb, which keeps drops on time. The option is refused if the group has other members. |
-| When this room plays with other rooms | House-wide, Mirrored (default) or Independent; see *Show with other rooms* above. |
-| Color format | Automatic: each bulb gets its native format (Hue: CIE xy; Third Reality: hue/saturation, the same thing its *Native hue/saturation color* quirk switch does). Nothing on the bulbs is switched during a show, so there is nothing to put back. If Hue and Third Reality bulbs don't match side by side, force **Hue/saturation for every bulb** or **CIE xy for every bulb**. A ZHA group mixing formats sends colors bulb by bulb. |
-| Zigbee frame budget | 20 frames/s per Zigbee network (the default). Rooms on that network playing at the same time share it; the lowest value set in any of them applies. The governor backs off by itself if the mesh gets congested. |
-| Min. group spacing | 2 s. Multicast frames fill the coordinator's broadcast table, so don't go lower. |
+| Bulb positions from | **Floor plan**: where each bulb is pinned on the `floorplan-positions` dashboard (a Manual room switches over once every bulb is pinned). **Manual**: the layout below. |
+| Bulb layout (manual) | One `x, y` per bulb, 0–100 across and down seen from above, optionally prefixed by the bulb's name, entity id or number (`Kitchen bulb 1: 22, 29`). Without it the bulbs are a row. |
+| Zigbee group | Recommended: a ZHA or Zigbee2MQTT group with exactly the room's bulbs, so whole-room changes take one multicast frame. |
+| When this room plays with other rooms | Mirrored |
+| Color format | Automatic: each bulb's native format. Force hue/saturation or CIE xy if bulbs don't match side by side. |
+| Zigbee frame budget | 20 frames/s per network; the lowest value among its playing rooms applies, and it backs off on congestion. |
+| Min. group spacing | 2 s; lower overfills the coordinator's broadcast table. |
 | Min/Max brightness | 15 % / 100 % |
-| Pause Adaptive Lighting during a show | On (default). Every Adaptive Lighting switch that controls this room's lights (found from Adaptive Lighting's own light lists by Zigbee device, so an entry that lists the room's ZHA group light or a group helper counts) is turned off when the show starts and back on afterwards, if it was on. A switch shared by two rooms stays off until the last of them stops. The status sensor's `paused_during_show` attribute lists what will be paused. |
-| Pause during a show | Other automations that would fight the show, e.g. the room's occupancy and illuminance automations. |
+| Pause Adaptive Lighting during a show | On: Adaptive Lighting switches controlling the room's lights are paused and restored. |
+| Pause during a show | Other automations that would fight the show. |
 | Restore after | 10 s |
-
-Manual layouts used before the floor plan (both rooms are on the floor plan now). Kitchen (1 top center, 2 left upper, 3 right middle, 4 left lower, 5 right bottom; assumes the *Lights* list is in that order):
-
-```
-43, 13
-22, 36
-62, 48
-23, 65
-63, 81
-```
-
-Dining room layout (1 top left, 2 top right, 3 bottom right, 4 bottom left; named, so the *Lights* order doesn't matter):
-
-```
-light.dinning_room_overhead_bulb_1: 22, 29
-light.dinning_room_overhead_bulb_2: 76, 29
-light.dinning_room_overhead_bulb_3: 76, 72
-light.dinning_room_overhead_bulb_4: 22, 73
-```
 
 ## Entities
 
-- `switch.<name>_sync`: arms or disarms the integration. Turning it off ends a running show and restores the lights.
-- `select.<name>_effect`: picks the effect.
-- `number.<name>_latency_offset`: positive values fire the lights earlier.
-- `number.<name>_intensity`: how hard the effects hit, 10–100 %.
-- `sensor.<name>_status`: the connection and show state. Its attributes show `bpm`, `pulse_source` (beats, tempo, onsets or none), `frames_per_second`, `rate_limit`, `zigbee_rtt_ms`, `lead_ms`, frame counters and the current palette.
+- `switch.<name>_sync`: arms the integration; off ends a show and restores the lights.
+- `select.<name>_effect`: the effect.
+- `number.<name>_latency_offset`: positive fires the lights earlier.
+- `number.<name>_intensity`: 10–100 %.
+- `sensor.<name>_status`: connection and show state, with attributes such as `bpm`, `pulse_source`, `zigbee_rtt_ms`, frame counters, `resting_bulbs`, `z2m_acknowledged` and the palette.
 
-### Calibrating
-
-Pick **Beat breathe** and play something with a clear kick drum. Watch whether the brightness peaks land on the kick. Adjust **Latency offset** in steps of 20–30 ms: positive if the lights are late, negative if early. The integration already compensates the measured Zigbee delay, so this offset only covers the speaker side, mostly AirPlay buffering.
+**Calibrating:** pick **Beat breathe**, play something with a clear kick, and adjust **Latency offset** in 20–30 ms steps until the peaks land on the kick. The Zigbee delay is already measured; the offset only covers the speaker side (mostly AirPlay buffering).
 
 ## Zigbee notes
 
-- Party mode plans each beat 250 ms ahead. When a look changes, the new colors go out up to half a beat before the first hit, so colors and hits don't compete for airtime at the drop. At equal priority a color is sent before a brightness change, so a bulb never flashes up in its old color.
-- Late frames are dropped, never played late: a hit that can't reach the bulb within 150 ms of its beat is skipped.
-- A bulb that fails 4 frames in a row (typically switched off at the wall) is rested for 60 s instead of being retried on every beat; the status sensor lists it under `resting_bulbs`. Smart bulbs behind a wall switch need power all the time: put Inovelli switches in *smart bulb mode*.
-
-- Every command is one ZCL frame, either `Level Control / move_to_level` or `Color Control / move_to_color`, with the bulb doing the fade. On ZHA, frames go directly to ZHA's zigpy cluster objects, so the event bus is not flooded with `call_service` events; if ZHA's internals change, it falls back to the `zha.issue_zigbee_*_command` services. On Zigbee2MQTT the same frames are sent with the `raw` action of `bridge/request/action`, addressed by each bulb's network address from `bridge/devices`; a bulb's ZCL error status fails the frame as it does on ZHA. Nothing has to be set up in Zigbee2MQTT. The status sensor's `z2m_acknowledged` turns `true` once Zigbee2MQTT answers; `false` means it never has, and it needs a version with the `raw` action. A show sends many frames, so set Zigbee2MQTT's `advanced: log_level: warning` to stop it logging every MQTT message.
-- At most 6 frames are in flight at once, out of zigpy's 8 request slots, so other devices are slowed during a show but never starved.
-- The bulbs report their new brightness and color back to ZHA, so the light entities update during a show, several times a second per bulb. That's history-database writes, nothing more. If you want them out of the history, add the bulbs to `recorder: exclude: entities:` in `configuration.yaml`. That part of the configuration can only be edited in YAML, so make it a managed edit: keep a copy of the file, run **Check configuration** in the **YAML** tab of **Tools**, then restart (recorder settings are not reloadable). Ask Claude to make the edit through Home Assistant's config API (it backs the file up and validates it first) rather than hand-editing.
+- Each command is one ZCL frame (`move_to_level` or `move_to_color`) with the bulb doing the fade. Colors go out up to half a beat before their hit, and before brightness at the same moment.
+- Frames that can't land within 150 ms of their beat are dropped, never played late. At most 6 are in flight at once.
+- A bulb failing 4 frames in a row (e.g. off at the wall) is rested for 60 s. Keep smart bulbs powered (e.g. Inovelli *smart bulb mode*).
+- ZHA: frames go straight to zigpy, falling back to `zha.issue_zigbee_*_command` if ZHA's internals change.
+- Zigbee2MQTT: frames use the `raw` action of `bridge/request/action`, addressed from `bridge/devices`, and each is answered with the bulb's own reply. `z2m_acknowledged: false` means Zigbee2MQTT never answered.
+- Bulbs report state back during a show, several times a second. To keep that out of history, add them to `recorder: exclude:`.
 
 ## Limitations
 
-- Beat tracking comes from Music Assistant's analysis (Smart Fades). Without it, the integration builds its own beat grid from onsets (`pulse_source: tempo`): it locks within a few seconds on a steady beat, holds through quiet passages, and has no downbeats. Music Assistant's beats take over whenever they arrive.
+- Without Music Assistant's beats (Smart Fades), the integration builds a beat grid from onsets (`pulse_source: tempo`), without downbeats.
 - ZCL transitions use 0.1 s steps.
-- The native hi-res path gets album art only. There is no beat data, because the lights are not part of that stream.
-- Zigbee2MQTT sends `raw` frames to the network unchecked. The integration only sends the few Level and Color Control frames it also sends on ZHA (checked against Zigbee2MQTT 2.14.4).
+- The native hi-res path gets album art only, no beats.
+- Zigbee2MQTT doesn't check `raw` frames; the integration only sends the Level and Color Control frames it also sends on ZHA.
 
 ## Development
 
