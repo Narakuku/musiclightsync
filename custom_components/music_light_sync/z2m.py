@@ -1,25 +1,22 @@
 """Send single ZCL frames to Zigbee2MQTT bulbs (unicast) or a Zigbee2MQTT group (multicast).
 
-Zigbee2MQTT's ``/set`` topic has no response, so frames go through its built-in
-generic converters, which every supported device has:
+Frames go through Zigbee2MQTT's documented ``bridge/request/action`` API with
+its built-in ``raw`` action, which hands the ZCL frame to zigbee-herdsman's
+``sendRaw`` as is:
 
-* ``zclcommand`` (unicast): the exact ZCL command ZHA would send, with
-  ``check_status`` so a ZCL error status fails it, and ``logging`` so success
-  is logged once the bulb's default response arrives;
-* ``command`` (group): one multicast frame, logged once it has been sent;
-* ``read``: Color cluster attributes, logged as a read result.
+* unicast: the coordinator adapter waits for the bulb's own reply (the ZCL
+  default response, or the read response), matched by Zigbee sequence number;
+* group: one multicast frame, answered once the coordinator has accepted it.
 
-Each frame carries a unique id (``mls_id``) in its payload. Zigbee herdsman
-only encodes the parameters the ZCL command defines, so the bulb never sees it,
-but it appears in the "Invoked ..." success log and in the "... failed" error
-log, both of which Zigbee2MQTT publishes on ``<base>/bridge/logging``. That is
-the frame's acknowledgement and round trip.
+Zigbee2MQTT then publishes the result on ``<base>/bridge/response/action``
+with the request's ``transaction``: ``status: ok`` with the bulb's reply frame
+(its ZCL status byte fails the frame like ZHA does), or ``status: error`` with
+the reason (timeout, no route, adapter busy). That is the frame's
+acknowledgement and round trip; nothing depends on Zigbee2MQTT's log output.
 
-The success log is an info message in the ``zhc:tz`` namespace, so Zigbee2MQTT
-must log that namespace at info (``advanced.log_namespaced_levels``). When its
-settings (``bridge/info``) say it doesn't, or are unknown and acknowledgements
-never arrive, frames are sent unacknowledged and paced at a fixed rate instead.
-When the settings say it does, a missing acknowledgement is a failed frame.
+The raw action is addressed by network address and endpoint number, so both
+come from the retained ``bridge/devices``, which Zigbee2MQTT republishes when
+a device's network address changes.
 """
 
 from __future__ import annotations
@@ -29,10 +26,8 @@ import itertools
 import json
 import logging
 import random
-import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import callback
@@ -62,29 +57,24 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_BASE_TOPIC = "zigbee2mqtt"
-MARK = "mls_id"
-_MARK_RE = re.compile(rf'"{MARK}":(\d+)')
-_FAILED_RE = re.compile(r"Publish '(?:set|get)' '(\w+)' to '(.*?)' failed: '(.*)'", re.DOTALL)
-_READ_RESULT = "Read result of 'lightingColorCtrl': "
-
-# Without acknowledgements a frame holds its in-flight slot this long, which
-# paces the governor (6 slots -> at most ~17 frames/s) instead of the round trip.
-UNCONFIRMED_HOLD_S = 0.35
-# Frames timing out in a row, with no acknowledgement in between, before a
-# bridge whose log settings are unknown is treated as not logging them.
-SILENT_TIMEOUTS = 8
 DISCOVERY_WAIT_S = 1.5
 RETAINED_WAIT_S = 2.0
+# How long the coordinator adapter waits for the bulb's reply. Our own wait is
+# longer by the MQTT round trips, so the adapter's verdict always arrives first.
+ADAPTER_TIMEOUT_S = SEND_TIMEOUT_S - 0.5
+# Requests unanswered in a row, with no answer ever seen, before warning that
+# Zigbee2MQTT doesn't handle bridge/request/action at all.
+UNANSWERED_WARN = 8
 
-# Color cluster attribute names as zigbee-herdsman reports them.
-_COLOR_ATTRS = {
-    "colorMode": ATTR_COLOR_MODE,
-    "colorTemperature": ATTR_COLOR_TEMP,
-    "currentX": ATTR_CURRENT_X,
-    "currentY": ATTR_CURRENT_Y,
-    "currentHue": ATTR_CURRENT_HUE,
-    "currentSaturation": ATTR_CURRENT_SAT,
-}
+FRAME_GLOBAL, FRAME_SPECIFIC = 0, 1
+CLIENT_TO_SERVER = 0
+ZCL_READ_RSP, ZCL_DEFAULT_RSP = 0x01, 0x0B
+ZCL_SUCCESS = 0x00
+
+# Color cluster attributes the hand-back record needs.
+_COLOR_ATTR_IDS = (ATTR_COLOR_MODE, ATTR_COLOR_TEMP, ATTR_CURRENT_X, ATTR_CURRENT_Y, ATTR_CURRENT_HUE, ATTR_CURRENT_SAT)
+# ZCL data type -> value size in bytes, for the types those attributes use.
+_TYPE_SIZES = {0x10: 1, 0x18: 1, 0x20: 1, 0x21: 2, 0x30: 1}
 
 
 def _mqtt() -> Any:
@@ -93,27 +83,78 @@ def _mqtt() -> Any:
     return mqtt
 
 
-def effective_level(config: dict[str, Any], namespace: str = "zhc:tz") -> str:
-    """The log level Zigbee2MQTT applies to a namespace (namespaced levels fall back to their parent)."""
-    advanced = config.get("advanced") or {}
-    levels = advanced.get("log_namespaced_levels") or {}
-    parts = namespace.split(":")
-    while parts:
-        if (level := levels.get(":".join(parts))) is not None:
-            return str(level)
-        parts.pop()
-    return str(advanced.get("log_level", "info"))
+def reply_frame(data: Any) -> tuple[int, bytes]:
+    """(ZCL command id, payload) of the bulb's reply in a raw action response."""
+    raw = data.get("data") if isinstance(data, dict) else None
+    if isinstance(raw, dict):  # a Node.js Buffer as JSON: {"type": "Buffer", "data": [..]}
+        raw = raw.get("data")
+    if not isinstance(raw, list) or len(raw) < 3:
+        raise HomeAssistantError("Zigbee2MQTT returned no reply frame")
+    frame = bytes(raw)
+    header = 5 if frame[0] & 0x04 else 3  # frame control, [manufacturer code], sequence number, command id
+    if len(frame) < header:
+        raise HomeAssistantError("Zigbee2MQTT returned a truncated reply frame")
+    return frame[header - 1], frame[header:]
 
 
-@dataclass
-class _Pending:
-    future: asyncio.Future[None]
-    target: str
-    sent_s: float = field(default_factory=time.monotonic)
+def reply_status(data: Any) -> int:
+    """The ZCL status a bulb answered a command with (its default response)."""
+    command, payload = reply_frame(data)
+    if command != ZCL_DEFAULT_RSP or len(payload) < 2:
+        raise HomeAssistantError(f"Unexpected reply to a light command (ZCL command 0x{command:02x})")
+    return payload[1]
+
+
+def read_attributes(data: Any) -> dict[int, int]:
+    """Attribute id -> value from a read response (attributes the bulb lacks are left out)."""
+    command, payload = reply_frame(data)
+    if command != ZCL_READ_RSP:
+        raise HomeAssistantError(f"Unexpected reply to an attribute read (ZCL command 0x{command:02x})")
+    values: dict[int, int] = {}
+    pos = 0
+    while pos + 3 <= len(payload):
+        attr_id = int.from_bytes(payload[pos : pos + 2], "little")
+        status = payload[pos + 2]
+        pos += 3
+        if status != ZCL_SUCCESS:
+            continue
+        if pos >= len(payload) or (size := _TYPE_SIZES.get(payload[pos])) is None:
+            break  # a type these attributes don't use: stop rather than misread
+        value = payload[pos + 1 : pos + 1 + size]
+        if len(value) < size:
+            break
+        values[attr_id] = int.from_bytes(value, "little")
+        pos += 1 + size
+    return values
+
+
+def endpoint_id(device: dict[str, Any], endpoint_name: str | None) -> int:
+    """The endpoint number a light is on, from its bridge/devices entry.
+
+    A named endpoint (e.g. "l1") is looked up by name; the device's default
+    light is the lowest endpoint with the Color, else the Level Control cluster.
+    """
+    endpoints = device.get("endpoints") if isinstance(device.get("endpoints"), dict) else {}
+    if endpoint_name is not None:
+        if endpoint_name.isdigit():
+            return int(endpoint_name)
+        for key, endpoint in endpoints.items():
+            if isinstance(endpoint, dict) and endpoint.get("name") == endpoint_name:
+                return int(key)
+        raise HomeAssistantError(f"{device.get('friendly_name')} has no endpoint '{endpoint_name}'")
+    ids = sorted(int(k) for k in endpoints if str(k).isdigit())
+    for cluster in ("lightingColorCtrl", "genLevelCtrl"):
+        for ep in ids:
+            inputs = ((endpoints[str(ep)] or {}).get("clusters") or {}).get("input") or []
+            if cluster in inputs:
+                return ep
+    if not ids:
+        raise HomeAssistantError(f"Zigbee2MQTT lists no endpoints for {device.get('friendly_name')}")
+    return ids[0]
 
 
 class Z2mBridge:
-    """One Zigbee2MQTT instance (base topic): its devices, groups and command log."""
+    """One Zigbee2MQTT instance (base topic): its devices, groups and raw requests."""
 
     def __init__(self, hass: HomeAssistant, base_topic: str) -> None:
         self.hass = hass
@@ -121,14 +162,11 @@ class Z2mBridge:
         self.online: bool | None = None
         self.devices: dict[str, dict[str, Any]] = {}  # ieee ("0x...") -> bridge/devices entry
         self.groups: dict[int, dict[str, Any]] = {}  # id -> bridge/groups entry
-        self.logs_commands: bool | None = None  # from bridge/info; None until known
-        self.silent = False  # acknowledgements stopped arriving although expected
-        self._marks = itertools.count(random.randrange(1, 1 << 30))
-        self._pending: dict[int, _Pending] = {}
-        self._read: asyncio.Future[dict[str, Any]] | None = None
-        self._read_lock = asyncio.Lock()
-        self._silent_timeouts = 0
-        self._ever_acknowledged = False
+        self.answering: bool | None = None  # whether bridge/request/action answers; None until known
+        self._prefix = f"mls-{random.randrange(1 << 32):08x}-"
+        self._ids = itertools.count(1)
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._unanswered = 0
         self._unsubs: list[Callable[[], None]] = []
         self.users = 0
 
@@ -142,10 +180,9 @@ class Z2mBridge:
             raise HomeAssistantError("MQTT is not available")
         for suffix, handler in (
             ("bridge/state", self._on_state),
-            ("bridge/info", self._on_info),
             ("bridge/devices", self._on_devices),
             ("bridge/groups", self._on_groups),
-            ("bridge/logging", self._on_logging),
+            ("bridge/response/action", self._on_response),
         ):
             self._unsubs.append(await mqtt.async_subscribe(self.hass, f"{self.base}/{suffix}", handler, qos=0))
 
@@ -153,15 +190,10 @@ class Z2mBridge:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
-        for pending in self._pending.values():
-            if not pending.future.done():
-                pending.future.set_exception(HomeAssistantError("Zigbee2MQTT link stopped"))
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(HomeAssistantError("Zigbee2MQTT link stopped"))
         self._pending.clear()
-
-    @property
-    def confirming(self) -> bool:
-        """Whether frames are acknowledged (and so can be timed and failed)."""
-        return self.logs_commands is not False and not self.silent
 
     # ------------------------------------------------------------ bridge topics
 
@@ -179,23 +211,6 @@ class Z2mBridge:
         self.online = state == "online"
 
     @callback
-    def _on_info(self, msg: Any) -> None:
-        data = self._json(msg.payload)
-        if not isinstance(data, dict) or not isinstance(data.get("config"), dict):
-            return
-        level = effective_level(data["config"])
-        logs = level in ("info", "debug")
-        if logs != self.logs_commands:
-            self.logs_commands = logs
-            if not logs:
-                _LOGGER.warning(
-                    "Zigbee2MQTT (%s) logs 'zhc:tz' at %s, so light frames can't be acknowledged; "
-                    "set advanced.log_namespaced_levels: {zhc:tz: info} for timing and backoff",
-                    self.base,
-                    level,
-                )
-
-    @callback
     def _on_devices(self, msg: Any) -> None:
         data = self._json(msg.payload)
         if isinstance(data, list):
@@ -210,66 +225,15 @@ class Z2mBridge:
             self.groups = {int(g["id"]): g for g in data if isinstance(g, dict) and "id" in g}
 
     @callback
-    def _on_logging(self, msg: Any) -> None:
+    def _on_response(self, msg: Any) -> None:
         data = self._json(msg.payload)
-        if not isinstance(data, dict) or not isinstance(message := data.get("message"), str):
+        if not isinstance(data, dict) or not isinstance(transaction := data.get("transaction"), str):
             return
-        if _READ_RESULT in message and self._read is not None and not self._read.done():
-            result = self._json(message.split(_READ_RESULT, 1)[1])
-            if isinstance(result, dict):
-                self._read.set_result(result)
-            return
-        failed = _FAILED_RE.search(message)
-        if (match := _MARK_RE.search(message)) is not None:
-            pending = self._pending.get(int(match[1]))
-            if pending is None or pending.future.done():
-                return
-            if failed is not None or " failed (" in message:
-                pending.future.set_exception(HomeAssistantError(message))
-            elif "Invoked " in message:
-                self._acknowledged()
-                pending.future.set_result(None)
-            return
-        if failed is None:
-            return
-        key, target, error = failed.groups()
-        if key == "read" and self._read is not None and not self._read.done():
-            self._read.set_exception(HomeAssistantError(error))
-            return
-        # A failure without our id (e.g. an empty group has no converter): the oldest frame to that target.
-        for pending in sorted(self._pending.values(), key=lambda p: p.sent_s):
-            if pending.target == target and not pending.future.done():
-                pending.future.set_exception(HomeAssistantError(error))
-                return
+        future = self._pending.get(transaction)
+        if future is not None and not future.done():
+            future.set_result(data)
 
-    def _acknowledged(self) -> None:
-        self._silent_timeouts = 0
-        self._ever_acknowledged = True
-        if self.silent:
-            self.silent = False
-            _LOGGER.info("Zigbee2MQTT (%s) acknowledges light frames again", self.base)
-
-    def _timed_out(self) -> None:
-        self._silent_timeouts += 1
-        if self._silent_timeouts != SILENT_TIMEOUTS or self.silent:
-            return
-        if self.logs_commands:
-            # Zigbee2MQTT says it logs them, so these are real failures (e.g. the bulbs
-            # are off at the wall): keep failing them so they are rested, not flooded.
-            if not self._ever_acknowledged:
-                _LOGGER.warning(
-                    "Zigbee2MQTT (%s) logs 'zhc:tz' at info but no light frame has been acknowledged; "
-                    "its log format may have changed",
-                    self.base,
-                )
-            return
-        self.silent = True
-        _LOGGER.warning(
-            "Zigbee2MQTT (%s) is not acknowledging light frames; sending them unacknowledged at a fixed pace",
-            self.base,
-        )
-
-    # ------------------------------------------------------------ names
+    # ------------------------------------------------------------ names and addresses
 
     def device_name(self, ieee: str) -> str:
         device = self.devices.get(ieee.lower())
@@ -279,48 +243,55 @@ class Z2mBridge:
         group = self.groups.get(group_id)
         return str(group.get("friendly_name")) if group and group.get("friendly_name") else str(group_id)
 
+    def address(self, ieee: str, endpoint_name: str | None) -> tuple[int, int]:
+        """(network address, endpoint number) of a light, from bridge/devices."""
+        device = self.devices.get(ieee.lower())
+        if device is None or not isinstance(device.get("network_address"), int):
+            raise HomeAssistantError(f"Zigbee2MQTT ({self.base}) doesn't list {ieee} (yet)")
+        return device["network_address"], endpoint_id(device, endpoint_name)
+
     # ------------------------------------------------------------ requests
 
-    async def async_request(self, topic: str, payload: dict[str, Any], mark: int, target: str) -> float | None:
-        """Publish one marked frame and wait for its acknowledgement.
+    async def async_raw(self, params: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+        """Send one raw ZCL request and wait for Zigbee2MQTT's answer to it.
 
-        Returns the round trip in seconds, or None when Zigbee2MQTT isn't
-        acknowledging frames (then the frame has been held for a fixed time).
-        Raises when Zigbee2MQTT reports the frame failed, or on timeout.
+        Returns the response's ``data`` (the bulb's reply for a unicast).
+        Raises when Zigbee2MQTT answers with an error, or doesn't answer in time.
         """
         if self.online is False:
             raise HomeAssistantError(f"Zigbee2MQTT ({self.base}) is offline")
-        future: asyncio.Future[None] = self.hass.loop.create_future()
-        self._pending[mark] = _Pending(future, target)
-        confirming = self.confirming
-        start = time.monotonic()
+        transaction = f"{self._prefix}{next(self._ids)}"
+        future: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
+        self._pending[transaction] = future
+        body = {"action": "raw", "params": params, "transaction": transaction}
         try:
-            await _mqtt().async_publish(self.hass, f"{self.base}/{topic}", json.dumps(payload), qos=0, retain=False)
+            await _mqtt().async_publish(
+                self.hass, f"{self.base}/bridge/request/action", json.dumps(body), qos=0, retain=False
+            )
             try:
-                async with asyncio.timeout(SEND_TIMEOUT_S if confirming else UNCONFIRMED_HOLD_S):
-                    await future
+                async with asyncio.timeout(timeout_s):
+                    response = await future
             except TimeoutError:
-                if not confirming:
-                    return None
-                self._timed_out()
-                raise HomeAssistantError(f"No acknowledgement from Zigbee2MQTT for {target}") from None
-            return time.monotonic() - start
+                self._not_answered()
+                raise HomeAssistantError(f"No answer from Zigbee2MQTT ({self.base})") from None
         finally:
-            self._pending.pop(mark, None)
+            self._pending.pop(transaction, None)
+        self._unanswered = 0
+        self.answering = True
+        if response.get("status") != "ok":
+            raise HomeAssistantError(str(response.get("error") or "Zigbee2MQTT reported an error"))
+        data = response.get("data")
+        return data if isinstance(data, dict) else {}
 
-    def next_mark(self) -> int:
-        return next(self._marks)
-
-    async def async_read(self, topic: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """One attribute read at a time: its result log names the cluster but not the device."""
-        async with self._read_lock:
-            self._read = self.hass.loop.create_future()
-            try:
-                await _mqtt().async_publish(self.hass, f"{self.base}/{topic}", json.dumps(payload), qos=0, retain=False)
-                async with asyncio.timeout(READ_TIMEOUT_S):
-                    return await self._read
-            finally:
-                self._read = None
+    def _not_answered(self) -> None:
+        self._unanswered += 1
+        if self._unanswered == UNANSWERED_WARN and not self.answering:
+            self.answering = False
+            _LOGGER.warning(
+                "Zigbee2MQTT (%s) has not answered any light frame on bridge/response/action; "
+                "Music Light Sync needs a Zigbee2MQTT version with the 'raw' action",
+                self.base,
+            )
 
 
 # ---------------------------------------------------------------- output
@@ -351,28 +322,28 @@ class Z2mOutput:
         self._group_hue = all(b.is_hue for b in bulbs)
 
     def invalidate(self) -> None:
-        """Nothing is cached per frame."""
+        """Nothing is cached (addresses are read from bridge/devices for every frame)."""
 
     def diagnostics(self) -> dict[str, Any]:
         return {
             "zigbee_stack": "zigbee2mqtt",
             "z2m_base_topic": self.bridge.base,
             "z2m_online": self.bridge.online,
-            "z2m_acknowledged": self.bridge.confirming,
+            "z2m_acknowledged": self.bridge.answering,
         }
 
-    def _topic(self, target: int) -> tuple[str, str]:
-        """MQTT topic (below the base) and the name Zigbee2MQTT logs for the target."""
+    def _destination(self, target: int) -> dict[str, Any]:
+        """Where a raw frame goes: the group id, or the bulb's network address and endpoint."""
         if target == GROUP:
             assert self.group_id is not None
-            return f"{self.group_id}/set", self.bridge.group_name(self.group_id)
+            return {"group_id": self.group_id}
         bulb = self.bulbs[target]
-        endpoint = f"/{bulb.endpoint_name}" if bulb.endpoint_name else ""
-        # By IEEE address, so renaming the device in Zigbee2MQTT doesn't break the room.
-        return f"{bulb.ieee}{endpoint}/set", self.bridge.device_name(bulb.ieee)
+        network_address, endpoint = self.bridge.address(bulb.ieee, bulb.endpoint_name)
+        return {"ieee_address": bulb.ieee, "network_address": network_address, "dst_endpoint": endpoint}
 
     def _frame(self, cmd: Command) -> tuple[str, str, dict[str, int]]:
         if cmd.level is not None:
+            # No options: "moveToLevel" (not "...WithOnOff") never switches a bulb on.
             return "genLevelCtrl", "moveToLevel", {"level": cmd.level, "transtime": cmd.transition_ds}
         if cmd.target == GROUP:
             fmt, hue_gamut = self.group_format, self._group_hue
@@ -382,29 +353,28 @@ class Z2mOutput:
         command, params = color_frame(cmd.rgb, cmd.transition_ds, fmt, hue_gamut=hue_gamut)
         return "lightingColorCtrl", _COMMAND_NAMES[command], {_PARAM_NAMES[k]: v for k, v in params.items()}
 
-    async def _async_command(self, target: int, cluster: str, command: str, params: dict[str, int]) -> float | None:
-        topic, name = self._topic(target)
-        mark = self.bridge.next_mark()
-        params = {**params, MARK: mark}
-        if target == GROUP:
-            # The generic "zclcommand" converter is endpoint-only; "command" works on groups.
-            body = {"command": {"cluster": cluster, "command": command, "payload": params}}
-        else:
-            body = {
-                "zclcommand": {
-                    "cluster": cluster,
-                    "command": command,
-                    "frametype": 1,  # cluster specific
-                    "payload": params,
-                    "log_payload": {MARK: mark},  # what the failure log shows instead of the payload
-                    "check_status": True,
-                    "logging": True,
-                }
-            }
-        return await self.bridge.async_request(topic, body, mark, name)
+    async def _async_command(self, target: int, cluster: str, command: str, params: dict[str, int]) -> float:
+        raw = {
+            **self._destination(target),
+            "cluster_key": cluster,
+            "zcl": {
+                "frame_type": FRAME_SPECIFIC,
+                "direction": CLIENT_TO_SERVER,
+                "command_key": command,
+                "payload": params,
+            },
+            "timeout": int(ADAPTER_TIMEOUT_S * 1000),
+        }
+        start = time.monotonic()
+        data = await self.bridge.async_raw(raw, SEND_TIMEOUT_S)
+        rtt = time.monotonic() - start
+        # A multicast has no reply: Zigbee2MQTT answers once the coordinator has sent it.
+        if target != GROUP and (status := reply_status(data)) != ZCL_SUCCESS:
+            raise HomeAssistantError(f"Bulb answered with ZCL status {status}")
+        return rtt
 
-    async def async_send(self, cmd: Command) -> float | None:
-        """Send one frame; return its round trip in seconds (None if unacknowledged). Raises on failure."""
+    async def async_send(self, cmd: Command) -> float:
+        """Send one frame; return its round trip in seconds. Raises on failure."""
         if cmd.target == GROUP and self.group_id is None:
             raise HomeAssistantError("Group command without a Zigbee2MQTT group configured")
         cluster, command, params = self._frame(cmd)
@@ -412,16 +382,22 @@ class Z2mOutput:
 
     async def async_read_color(self, target: int) -> dict[str, Any] | None:
         """The color a bulb holds (also while off), in the hand-back record's format; None if unreadable."""
-        if not self.bridge.confirming:
-            return None
-        topic, _name = self._topic(target)
         try:
-            result = await self.bridge.async_read(
-                topic, {"read": {"cluster": "lightingColorCtrl", "attributes": list(_COLOR_ATTRS)}}
-            )
+            raw = {
+                **self._destination(target),
+                "cluster_key": "lightingColorCtrl",
+                "zcl": {
+                    "frame_type": FRAME_GLOBAL,
+                    "direction": CLIENT_TO_SERVER,
+                    "command_key": "read",
+                    "payload": [{"attrId": attr} for attr in _COLOR_ATTR_IDS],
+                },
+                "timeout": int(READ_TIMEOUT_S * 1000),
+            }
+            data = await self.bridge.async_raw(raw, READ_TIMEOUT_S + 0.5)
+            return color_record(read_attributes(data))
         except Exception:  # noqa: BLE001 - bulb slow or unreachable: nothing to record
             return None
-        return color_record({_COLOR_ATTRS[k]: v for k, v in result.items() if k in _COLOR_ATTRS})
 
     async def async_set_color_while_off(self, target: int, color: dict[str, Any]) -> None:
         """Put a recorded color back on a bulb that is off, without switching it on (ZCL "execute if off")."""

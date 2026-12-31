@@ -1,4 +1,4 @@
-"""Zigbee2MQTT: bulb resolution, frames over MQTT, acknowledgement from bridge/logging, and rooms."""
+"""Zigbee2MQTT: bulb resolution, raw frames answered on bridge/response/action, and rooms."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from custom_components.music_light_sync.const import (
 )
 from custom_components.music_light_sync.engine import GROUP, Command
 from custom_components.music_light_sync.sendspin_link import SendspinLink, new_identity_hex
-from custom_components.music_light_sync.z2m import Z2mBridge, Z2mOutput, effective_level
+from custom_components.music_light_sync.z2m import Z2mBridge, Z2mOutput
 from custom_components.music_light_sync.zigbee import (
     BulbResolveError,
     MixedZigbeeStacks,
@@ -84,10 +84,21 @@ async def _publish(mqtt_mock: Any, count: int) -> tuple[str, dict[str, Any]]:
     return call.args[0], json.loads(call.args[1])
 
 
-def _log(hass: HomeAssistant, message: str, level: str = "info") -> None:
-    async_fire_mqtt_message(
-        hass, "zigbee2mqtt/bridge/logging", json.dumps({"level": level, "message": message, "namespace": "zhc:tz"})
-    )
+def _buffer(frame: list[int]) -> dict[str, Any]:
+    """A raw action's response data: the reply frame as Zigbee2MQTT serializes a Node.js Buffer."""
+    return {"clusterID": 8, "data": {"type": "Buffer", "data": frame}}
+
+
+def _answer(
+    hass: HomeAssistant, request: dict[str, Any], status: str = "ok", data: Any = None, error: str | None = None
+) -> None:
+    """Zigbee2MQTT's answer to a bridge/request/action request (its transaction echoed)."""
+    response: dict[str, Any] = {"status": status, "transaction": request["transaction"]}
+    if data is not None:
+        response["data"] = data
+    if error is not None:
+        response.update(data={}, error=error)
+    async_fire_mqtt_message(hass, "zigbee2mqtt/bridge/response/action", json.dumps(response))
 
 
 async def _bridge(hass: HomeAssistant) -> Z2mBridge:
@@ -96,7 +107,16 @@ async def _bridge(hass: HomeAssistant) -> Z2mBridge:
     async_fire_mqtt_message(
         hass,
         "zigbee2mqtt/bridge/devices",
-        json.dumps([{"ieee_address": IEEE, "friendly_name": "attic/sputnik 1"}]),
+        json.dumps(
+            [
+                {
+                    "ieee_address": IEEE,
+                    "friendly_name": "attic/sputnik 1",
+                    "network_address": 4821,
+                    "endpoints": {"1": {"clusters": {"input": ["genLevelCtrl", "lightingColorCtrl"]}}},
+                }
+            ]
+        ),
     )
     async_fire_mqtt_message(
         hass,
@@ -142,123 +162,104 @@ async def test_a_room_cannot_mix_zigbee_stacks(hass: HomeAssistant) -> None:
         resolve_bulbs(hass, [tasmota.entity_id])
 
 
-def test_effective_log_level_follows_namespace_parents() -> None:
-    assert effective_level({"advanced": {"log_level": "warning"}}) == "warning"
-    assert effective_level({"advanced": {"log_level": "warning", "log_namespaced_levels": {"zhc": "info"}}}) == "info"
-    config = {"advanced": {"log_level": "info", "log_namespaced_levels": {"zhc": "info", "zhc:tz": "error"}}}
-    assert effective_level(config) == "error"
-    assert effective_level({}) == "info"  # Zigbee2MQTT's default
+def test_endpoint_comes_from_bridge_devices() -> None:
+    device = {
+        "friendly_name": "lamp",
+        "endpoints": {
+            "1": {"clusters": {"input": ["genBasic"]}},
+            "11": {"clusters": {"input": ["genLevelCtrl", "lightingColorCtrl"]}},
+            "12": {"name": "l1", "clusters": {"input": ["genLevelCtrl"]}},
+        },
+    }
+    assert z2m.endpoint_id(device, None) == 11  # the default light: the color endpoint
+    assert z2m.endpoint_id(device, "l1") == 12
+    assert z2m.endpoint_id(device, "3") == 3
+    with pytest.raises(HomeAssistantError, match="no endpoint 'l2'"):
+        z2m.endpoint_id(device, "l2")
+
+
+def test_reply_frames_are_decoded_from_the_bytes() -> None:
+    assert z2m.reply_status(_buffer([0x18, 9, 0x0B, 0x00, 0x00])) == 0
+    # Manufacturer specific: two more header bytes before the sequence number.
+    assert z2m.reply_status(_buffer([0x1C, 0x0B, 0x10, 9, 0x0B, 0x07, 0x86])) == 0x86
+    with pytest.raises(HomeAssistantError, match="no reply frame"):
+        z2m.reply_status({})
 
 
 # ---------------------------------------------------------------- frames
 
 
-async def test_unicast_frames_are_raw_zcl_and_acknowledged_by_their_id(hass: HomeAssistant, mqtt_mock: Any) -> None:
+async def test_unicast_frames_are_raw_zcl_answered_by_transaction(hass: HomeAssistant, mqtt_mock: Any) -> None:
     bridge = await _bridge(hass)
-    bulbs = resolve_bulbs(hass, [_z2m_light(hass, "a", IEEE)])
-    out = Z2mOutput(hass, bulbs, None, bridge)
+    out = Z2mOutput(hass, resolve_bulbs(hass, [_z2m_light(hass, "a", IEEE)]), None, bridge)
 
     task = asyncio.create_task(out.async_send(Command(0, 0, 200, None, 5, 3)))
     topic, body = await _publish(mqtt_mock, 1)
-    assert topic == f"zigbee2mqtt/{IEEE}/set"  # by IEEE address: a rename in Zigbee2MQTT doesn't matter
-    frame = body["zclcommand"]
-    mark = frame["payload"]["mls_id"]
-    assert frame["cluster"] == "genLevelCtrl" and frame["command"] == "moveToLevel"
-    assert frame["payload"] == {"level": 200, "transtime": 5, "mls_id": mark}  # no options: never switches on
-    assert frame["log_payload"] == {"mls_id": mark}
-    assert frame["check_status"] is True and frame["logging"] is True
-    _log(
-        hass,
-        f"Invoked ZCL command genLevelCtrl.moveToLevel with payload '{json.dumps(frame['payload'], separators=(',', ':'))}'",
-    )
+    assert topic == "zigbee2mqtt/bridge/request/action"
+    assert body["action"] == "raw"
+    params = body["params"]
+    assert (params["ieee_address"], params["network_address"], params["dst_endpoint"]) == (IEEE, 4821, 1)
+    assert params["cluster_key"] == "genLevelCtrl"
+    assert params["zcl"] == {
+        "frame_type": 1,
+        "direction": 0,
+        "command_key": "moveToLevel",
+        "payload": {"level": 200, "transtime": 5},  # no options: never switches a bulb on
+    }
+    _answer(hass, {**body, "transaction": "someone-else"}, data=_buffer([0x18, 1, 0x0B, 0, 0x01]))  # not ours
+    _answer(hass, body, data=_buffer([0x18, 1, 0x0B, 0x00, 0x00]))
     assert await task >= 0  # the round trip
+    assert bridge.answering is True
 
     task = asyncio.create_task(out.async_send(Command(0, 0, None, (255, 0, 0), 3, 1)))
     _topic, body = await _publish(mqtt_mock, 2)
-    frame = body["zclcommand"]
     x, y = rgb_to_zcl_xy((255, 0, 0), hue_gamut=False)
-    assert (frame["cluster"], frame["command"]) == ("lightingColorCtrl", "moveToColor")
-    assert {k: frame["payload"][k] for k in ("colorx", "colory", "transtime")} == {
-        "colorx": x,
-        "colory": y,
-        "transtime": 3,
-    }
-    # A ZCL error status (check_status) or a delivery failure: Zigbee2MQTT logs it with our id.
-    _log(
-        hass,
-        f"Publish 'set' 'zclcommand' to 'attic/sputnik 1' failed: 'Error: ZCL command {IEEE}/1 "
-        f'lightingColorCtrl.moveToColor({{"mls_id":{frame["payload"]["mls_id"]}}}, {{}}) failed (Delivery failed)\'',
-        "error",
-    )
+    assert (body["params"]["cluster_key"], body["params"]["zcl"]["command_key"]) == ("lightingColorCtrl", "moveToColor")
+    assert body["params"]["zcl"]["payload"] == {"colorx": x, "colory": y, "transtime": 3}
+    _answer(hass, body, data=_buffer([0x18, 2, 0x0B, 0x07, 0x87]))  # the bulb's own ZCL error status
+    with pytest.raises(HomeAssistantError, match="ZCL status 135"):
+        await task
+
+    task = asyncio.create_task(out.async_send(Command(0, 0, 100, None, 5, 3)))
+    _topic, body = await _publish(mqtt_mock, 3)
+    _answer(hass, body, status="error", error="Delivery failed")  # timeout, no route, adapter busy
     with pytest.raises(HomeAssistantError, match="Delivery failed"):
         await task
     bridge.stop()
 
 
-async def test_group_frames_use_the_command_converter(hass: HomeAssistant, mqtt_mock: Any) -> None:
+async def test_group_frames_are_one_multicast(hass: HomeAssistant, mqtt_mock: Any) -> None:
     bridge = await _bridge(hass)
     out = Z2mOutput(hass, resolve_bulbs(hass, [_z2m_light(hass, "a", IEEE)]), 7, bridge)
     task = asyncio.create_task(out.async_send(Command(0, GROUP, 254, None, 0, 5)))
-    topic, body = await _publish(mqtt_mock, 1)
-    assert topic == "zigbee2mqtt/7/set"
-    payload = body["command"]["payload"]
-    _log(hass, f"Invoked 'genLevelCtrl.moveToLevel' with payload '{json.dumps(payload, separators=(',', ':'))}'")
+    _topic, body = await _publish(mqtt_mock, 1)
+    assert body["params"]["group_id"] == 7 and "ieee_address" not in body["params"]
+    _answer(hass, body)  # answered once the coordinator sent it; bulbs don't reply to multicasts
     assert await task >= 0
-    # An empty group has no converters, so its failure carries no id: it fails the group's oldest frame.
-    task = asyncio.create_task(out.async_send(Command(0, GROUP, 100, None, 0, 5)))
-    await _publish(mqtt_mock, 2)
-    _log(hass, "Publish 'set' 'command' to 'attic' failed: 'Error: no converter'", "error")
-    with pytest.raises(HomeAssistantError, match="no converter"):
-        await task
     bridge.stop()
 
 
-async def test_without_acknowledgements_frames_are_paced_not_failed(hass: HomeAssistant, mqtt_mock: Any) -> None:
+async def test_unanswered_frames_fail_and_warn_once(hass: HomeAssistant, mqtt_mock: Any) -> None:
     bridge = await _bridge(hass)
-    async_fire_mqtt_message(
-        hass, "zigbee2mqtt/bridge/info", json.dumps({"config": {"advanced": {"log_level": "warning"}}})
-    )
-    assert bridge.logs_commands is False and not bridge.confirming
-    out = Z2mOutput(hass, resolve_bulbs(hass, [_z2m_light(hass, "a", IEEE)]), None, bridge)
-    with patch.object(z2m, "UNCONFIRMED_HOLD_S", 0.01):
-        assert await out.async_send(Command(0, 0, 200, None, 5, 3)) is None
-        assert await out.async_read_color(0) is None  # read results aren't logged either
-    assert out.diagnostics()["z2m_acknowledged"] is False
-    bridge.stop()
-
-
-async def test_acknowledgements_that_stop_switch_to_pacing_and_back(hass: HomeAssistant, mqtt_mock: Any) -> None:
-    bridge = await _bridge(hass)
-    out = Z2mOutput(hass, resolve_bulbs(hass, [_z2m_light(hass, "a", IEEE)]), None, bridge)
-    with patch.object(z2m, "SEND_TIMEOUT_S", 0.01), patch.object(z2m, "UNCONFIRMED_HOLD_S", 0.2):
-        for _ in range(z2m.SILENT_TIMEOUTS):
-            with pytest.raises(HomeAssistantError, match="No acknowledgement"):
-                await out.async_send(Command(0, 0, 200, None, 5, 3))
-        assert bridge.silent and not bridge.confirming
-        task = asyncio.create_task(out.async_send(Command(0, 0, 100, None, 5, 3)))
-        _topic, body = await _publish(mqtt_mock, z2m.SILENT_TIMEOUTS + 1)
-        _log(hass, f"Invoked ZCL command x with payload '{{\"mls_id\":{body['zclcommand']['payload']['mls_id']}}}'")
-        assert await task is not None  # acknowledged again: timed, and the bridge is trusted again
-    assert bridge.confirming
-    bridge.stop()
-
-
-async def test_with_logging_confirmed_unanswered_frames_stay_failures(hass: HomeAssistant, mqtt_mock: Any) -> None:
-    """Bulbs off at the wall must keep failing (to be rested), not be flooded unacknowledged."""
-    bridge = await _bridge(hass)
-    config = {"advanced": {"log_level": "warning", "log_namespaced_levels": {"zhc:tz": "info"}}}
-    async_fire_mqtt_message(hass, "zigbee2mqtt/bridge/info", json.dumps({"config": config}))
     out = Z2mOutput(hass, resolve_bulbs(hass, [_z2m_light(hass, "a", IEEE)]), None, bridge)
     with patch.object(z2m, "SEND_TIMEOUT_S", 0.01):
-        for _ in range(z2m.SILENT_TIMEOUTS + 2):
-            with pytest.raises(HomeAssistantError, match="No acknowledgement"):
+        for _ in range(z2m.UNANSWERED_WARN):
+            with pytest.raises(HomeAssistantError, match="No answer"):
                 await out.async_send(Command(0, 0, 200, None, 5, 3))
-    assert bridge.confirming
+    assert bridge.answering is False and out.diagnostics()["z2m_acknowledged"] is False
+    task = asyncio.create_task(out.async_send(Command(0, 0, 100, None, 5, 3)))
+    _topic, body = await _publish(mqtt_mock, z2m.UNANSWERED_WARN + 1)
+    _answer(hass, body, data=_buffer([0x18, 1, 0x0B, 0x00, 0x00]))
+    assert await task >= 0
+    assert bridge.answering is True
     bridge.stop()
 
 
-async def test_offline_bridge_fails_frames_at_once(hass: HomeAssistant, mqtt_mock: Any) -> None:
+async def test_offline_bridge_or_unknown_bulb_fails_frames_at_once(hass: HomeAssistant, mqtt_mock: Any) -> None:
     bridge = await _bridge(hass)
+    unknown = Z2mOutput(hass, resolve_bulbs(hass, [_z2m_light(hass, "b", IEEE2)]), None, bridge)
+    with pytest.raises(HomeAssistantError, match="doesn't list"):
+        await unknown.async_send(Command(0, 0, 200, None, 5, 3))
     async_fire_mqtt_message(hass, "zigbee2mqtt/bridge/state", json.dumps({"state": "offline"}))
     out = Z2mOutput(hass, resolve_bulbs(hass, [_z2m_light(hass, "a", IEEE)]), None, bridge)
     with pytest.raises(HomeAssistantError, match="offline"):
@@ -273,26 +274,30 @@ async def test_off_bulb_color_is_read_and_put_back_without_switching_it_on(hass:
 
     task = asyncio.create_task(out.async_read_color(0))
     _topic, body = await _publish(mqtt_mock, 1)
-    assert body == {
-        "read": {
-            "cluster": "lightingColorCtrl",
-            "attributes": ["colorMode", "colorTemperature", "currentX", "currentY", "currentHue", "currentSaturation"],
-        }
+    assert body["params"]["cluster_key"] == "lightingColorCtrl"
+    assert body["params"]["zcl"] == {
+        "frame_type": 0,
+        "direction": 0,
+        "command_key": "read",
+        "payload": [{"attrId": a} for a in (0x0008, 0x0007, 0x0003, 0x0004, 0x0000, 0x0001)],
     }
-    _log(hass, 'Read result of \'lightingColorCtrl\': {"colorMode":2,"colorTemperature":370,"currentX":1}')
+    read_rsp = [0x18, 3, 0x01]
+    read_rsp += [0x08, 0x00, 0x00, 0x30, 0x02]  # colorMode: enum8 2 (color temperature)
+    read_rsp += [0x07, 0x00, 0x00, 0x21, 0x72, 0x01]  # colorTemperature: uint16 370
+    read_rsp += [0x00, 0x00, 0x86]  # currentHue: unsupported
+    _answer(hass, body, data=_buffer(read_rsp))
     assert await task == {"mode": "color_temp", "mireds": 370}
 
     task = asyncio.create_task(out.async_set_color_while_off(0, {"mode": "color_temp", "mireds": 370}))
     _topic, body = await _publish(mqtt_mock, 2)
-    frame = body["zclcommand"]
-    assert frame["command"] == "moveToColorTemp"
-    assert {k: v for k, v in frame["payload"].items() if k != "mls_id"} == {
+    assert body["params"]["zcl"]["command_key"] == "moveToColorTemp"
+    assert body["params"]["zcl"]["payload"] == {
         "colortemp": 370,
         "transtime": 0,
         "optionsMask": 1,  # ZCL "execute if off", per frame: nothing on the bulb changes for good
         "optionsOverride": 1,
     }
-    _log(hass, f"Invoked ZCL command x with payload '{{\"mls_id\":{frame['payload']['mls_id']}}}'")
+    _answer(hass, body, data=_buffer([0x18, 4, 0x0B, 0x0A, 0x00]))
     await task
     bridge.stop()
 

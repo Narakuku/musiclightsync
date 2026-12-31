@@ -96,20 +96,6 @@ Timing jitter is about 50–150 ms. Zigbee allows only 10–20 frames per second
    - Next step, pre-filled from the room: **Name** `Music Sync - <Room>` (the entry and the room's player in Music Assistant) and **Lights**, every ZHA and Zigbee2MQTT color light in that area. Remove or add lights as needed; a light group helper is expanded in member order. Select a Zigbee2MQTT group's bulbs, not the group's own light.
 4. To change a room's area, name or lights later: the room's **⋮ → Reconfigure**. It keeps its Music Assistant player.
 
-## One-time setup in Zigbee2MQTT (Zigbee2MQTT bulbs only)
-
-1. In Zigbee2MQTT's configuration, let it log frame acknowledgements (the integration reads them for timing and backoff) and stop logging every MQTT message:
-
-   ```yaml
-   advanced:
-     log_level: warning
-     log_namespaced_levels:
-       zhc:tz: info
-   ```
-
-   Without it, frames are sent at a fixed pace with no backoff; the status sensor's `z2m_acknowledged` shows which.
-2. Recommended: a Zigbee2MQTT group with exactly the room's bulbs, picked as the room's group in **Configure**.
-
 ## One-time setup in Music Assistant
 
 1. **Each room's player** (e.g. **Music Sync - Dining Room**) appears under **Settings → Players**. Music Assistant hides visualizer players by default; the integration shows each room's player once (hide it again and it stays hidden). If the room's Status sensor reads *Waiting for approval in Music Assistant*, open the player and approve it with the one-click allow option rather than pairing; if it reads *Idle*, it is already connected and there is nothing to approve. Allowing it exposes nothing on the Home Assistant side, because the client only has the visualizer and color roles: no microphone and no audio output.
@@ -185,7 +171,7 @@ Pick **Beat breathe** and play something with a clear kick drum. Watch whether t
 - Late frames are dropped, never played late: a hit that can't reach the bulb within 150 ms of its beat is skipped.
 - A bulb that fails 4 frames in a row (typically switched off at the wall) is rested for 60 s instead of being retried on every beat; the status sensor lists it under `resting_bulbs`. Smart bulbs behind a wall switch need power all the time: put Inovelli switches in *smart bulb mode*.
 
-- Every command is one ZCL frame, either `Level Control / move_to_level` or `Color Control / move_to_color`, with the bulb doing the fade. On ZHA, frames go directly to ZHA's zigpy cluster objects, so the event bus is not flooded with `call_service` events; if ZHA's internals change, it falls back to the `zha.issue_zigbee_*_command` services. On Zigbee2MQTT the same frames are sent as raw ZCL commands over MQTT.
+- Every command is one ZCL frame, either `Level Control / move_to_level` or `Color Control / move_to_color`, with the bulb doing the fade. On ZHA, frames go directly to ZHA's zigpy cluster objects, so the event bus is not flooded with `call_service` events; if ZHA's internals change, it falls back to the `zha.issue_zigbee_*_command` services. On Zigbee2MQTT the same frames are sent with the `raw` action of `bridge/request/action`, addressed by each bulb's network address from `bridge/devices`; a bulb's ZCL error status fails the frame as it does on ZHA. Nothing has to be set up in Zigbee2MQTT. The status sensor's `z2m_acknowledged` turns `true` once Zigbee2MQTT answers; `false` means it never has, and it needs a version with the `raw` action. A show sends many frames, so set Zigbee2MQTT's `advanced: log_level: warning` to stop it logging every MQTT message.
 - At most 6 frames are in flight at once, out of zigpy's 8 request slots, so other devices are slowed during a show but never starved.
 - The bulbs report their new brightness and color back to ZHA, so the light entities update during a show, several times a second per bulb. That's history-database writes, nothing more. If you want them out of the history, add the bulbs to `recorder: exclude: entities:` in `configuration.yaml`. That part of the configuration can only be edited in YAML, so make it a managed edit: keep a copy of the file, run **Check configuration** in the **YAML** tab of **Tools**, then restart (recorder settings are not reloadable). Ask Claude to make the edit through Home Assistant's config API (it backs the file up and validates it first) rather than hand-editing.
 
@@ -194,7 +180,7 @@ Pick **Beat breathe** and play something with a clear kick drum. Watch whether t
 - Beat tracking comes from Music Assistant's analysis (Smart Fades). Without it, the integration builds its own beat grid from onsets (`pulse_source: tempo`): it locks within a few seconds on a steady beat, holds through quiet passages, and has no downbeats. Music Assistant's beats take over whenever they arrive.
 - ZCL transitions use 0.1 s steps.
 - The native hi-res path gets album art only. There is no beat data, because the lights are not part of that stream.
-- Zigbee2MQTT acknowledgements rely on its log text, which isn't a documented interface (checked against Zigbee2MQTT 2.14.4). If it changes, a warning is logged.
+- Zigbee2MQTT sends `raw` frames to the network unchecked. The integration only sends the few Level and Color Control frames it also sends on ZHA (checked against Zigbee2MQTT 2.14.4).
 
 ## Development
 
