@@ -605,6 +605,8 @@ class LightSyncController:
         self.show_group = group_id
         if group_id is not None and self.show_mode in (SHOW_HOUSE, SHOW_MIRRORED):
             self.engine.choreo.use_director(self.hub.acquire_director(group_id, id(self)))
+            if self._track_key is not None:
+                self.engine.choreo.set_track(self._track_key)
         else:
             self.engine.choreo.use_director(None)
         for group in {previous, group_id} - {None}:
@@ -984,6 +986,8 @@ class LightSyncController:
         choreo.volume = context.volume
         choreo.track_remaining_s = context.remaining_s
         if context.track != self._track_key:
+            if context.track is not None:
+                choreo.set_track(context.track)
             if self._track_key is not None and context.track is not None:
                 choreo.reset()  # a new song tells its own story
             self._track_key = context.track

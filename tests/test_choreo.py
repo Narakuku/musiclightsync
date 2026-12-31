@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import itertools
 import sys
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 
 import pytest
@@ -16,10 +16,14 @@ import pytest
 from custom_components.music_light_sync.choreo import (
     AMBER,
     BUILD_TONES,
+    LOOKS,
     WARM_WHITE,
     WHITE,
+    BeatInfo,
+    Director,
     Layout,
     Look,
+    LookCue,
     Section,
     default_layout,
 )
@@ -74,11 +78,14 @@ def run_song(
     ahead_s: float = 1.0,
     layout=KITCHEN,
     bulbs: int = 5,
+    track: object = None,
 ) -> Show:
     interval = int(60_000_000 / bpm)
     engine = EffectEngine(
         EngineSettings(bulbs=bulbs, min_level=10, max_level=254, layout=layout, has_group=group), Mode.PARTY, seed=seed
     )
+    if track is not None:
+        engine.choreo.set_track(track)
     engine.tracks_downbeats = True
     engine.budget_per_s = budget
     engine.intensity = intensity
@@ -121,6 +128,37 @@ def run_song(
 @pytest.fixture(scope="module")
 def show() -> Show:
     return run_song()
+
+
+def test_a_section_repeats_its_pattern_within_the_song() -> None:
+    show = run_song(track=("tidal://track/1", "Song"))
+    occurrences: dict[Section, list[list[tuple]]] = defaultdict(list)
+    previous = None
+    for look, section, _ in show.looks:
+        if section is not previous:
+            occurrences[section].append([])
+            previous = section
+        occurrences[section][-1].append((look.rhythm, look.groups, look.colors))
+    for section in (Section.BUILD, Section.PEAK):
+        first, second = occurrences[section][:2]
+        shared = min(len(first), len(second))
+        assert shared >= 1 and first[:shared] == second[:shared], section
+
+
+def test_a_replayed_look_slows_down_to_fit_a_smaller_budget() -> None:
+    director = Director(seed=1)
+    director.section = Section.PEAK
+    spec = next(s for s in LOOKS[Section.PEAK] if "eighth" in s.rates)
+    director._song_looks[Section.PEAK] = [LookCue(1, spec, spec.groupings[0], "eighth", 2, 5, (AMBER,))]
+
+    def replay(budget_per_s: float) -> LookCue | None:
+        director._section_look, director._recent = 0, deque(maxlen=2)
+        return director._replay_cue(BeatInfo(0, 400_000, 0, 4, True, False, -6.0, budget_per_s))
+
+    roomy = replay(200.0)
+    assert roomy is not None and (roomy.rate, roomy.seed) == ("eighth", 5)
+    tight = replay(1.0)  # the network backed off, or another room took half the budget
+    assert tight is not None and tight.rate != "eighth" and (tight.spec, tight.seed) == (spec, 5)
 
 
 # --------------------------------------------------------------- layout

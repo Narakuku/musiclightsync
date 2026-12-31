@@ -10,6 +10,9 @@ Song structure ("progressive color storytelling")
     on bar lines. A build is cool, dark and half-time; the drop switches
     instantly to warm high-contrast colors with a white impact bar; the outro
     lands softly on amber and warm white.
+    Within a song a section kind repeats its first pattern: the second drop
+    (or build, or breakdown) gets the first one's color pair and looks, in
+    the same order, as long as the next pair and look differ from the last.
 
 Two-color rule
     Each section uses one curated color pair for its mood (moody: deep blue +
@@ -445,6 +448,11 @@ class Director:
     """
 
     def __init__(self, seed: int | None = None) -> None:
+        self._track: object = None
+        # This song's sections: what each kind (drop, build, ...) looked like the
+        # first time, so the next drop of the same song plays the same pattern.
+        self._song_pairs: dict[Section, tuple[RGB, ...]] = {}
+        self._song_looks: dict[Section, list[LookCue]] = {}
         self._rng = random.Random(seed)
         self._album_hues: list[float] = []
         self.track_remaining_s: float | None = None
@@ -477,7 +485,15 @@ class Director:
         self._look: LookCue | None = None
         self._next: LookCue | None = None
         self._bars_done = 0
+        self._section_look = 0  # looks played in this occurrence of the section
         self._cues: deque[BeatCue] = deque(maxlen=8)
+
+    def set_track(self, track: object) -> None:
+        """The song playing: a new song forgets the previous song's sections."""
+        if track != self._track:
+            self._track = track
+            self._song_pairs.clear()
+            self._song_looks.clear()
 
     def set_palette(self, colors: list[RGB]) -> None:
         """Album-art colors: used to bias which mood pair is picked."""
@@ -555,7 +571,13 @@ class Director:
         if new_section:
             self.section = section
             self._section_bars = 0
-            self._pair = self._pick_pair()
+            self._section_look = 0
+            pair = self._song_pairs.get(section)
+            if pair is not None and pair != self._last_pair:
+                self._pair = self._last_pair = pair
+            else:
+                self._pair = self._pick_pair()
+                self._song_pairs.setdefault(section, self._pair)
             self._next = None
         self._section_bars += 1
         self._build_bars = self._build_bars + 1 if self.section is Section.BUILD else 0
@@ -566,6 +588,10 @@ class Director:
             self._look = self._next or self._new_cue(beat)
             self._next = None
             self._bars_done = 0
+            recorded = self._song_looks.setdefault(self.section, [])
+            if self._section_look == len(recorded):
+                recorded.append(self._look)
+            self._section_look += 1
             return True
         return False
 
@@ -666,6 +692,31 @@ class Director:
 
     # ----------------------------------------------------------- looks
 
+    def _replay_cue(self, beat: BeatInfo) -> LookCue | None:
+        """The look this section had at this point the first time it came in this song."""
+        recorded = self._song_looks.get(self.section, [])
+        if self._section_look >= len(recorded):
+            return None
+        old = recorded[self._section_look]
+        if (self._recent and old.spec.rhythm == self._recent[-1]) or not self._playable(old.spec, old.kind):
+            return None  # never the same look twice in a row; rooms may have changed
+        # The budget may be smaller now (backoff, another room playing): slow down to fit, never speed up.
+        rate = old.rate
+        while not self._fits(old.spec, old.kind, rate, beat) and rate != "bar":
+            rate = RATE_ORDER[RATE_ORDER.index(rate) + 1]
+        self._recent.append(old.spec.rhythm)
+        self._cue_id += 1  # a new id: rooms start it as a new look
+        return LookCue(self._cue_id, old.spec, old.kind, rate, old.bars, old.seed, self._pair)
+
+    def _fits(self, spec: LookSpec, kind: str, rate: str, beat: BeatInfo) -> bool:
+        """Every room's frames for this look at this rate fit its share of the frame budget."""
+        for room in self.rooms.values() or [RoomInfo(Layout.build(default_layout(1)), 1, beat.budget_per_s)]:
+            budget = room.budget_per_s * beat.interval / 1e6 * 0.85
+            groups = room.bulbs if kind == "solo" else TYPICAL_GROUPS.get(kind, -(-room.bulbs // 2))
+            if frames_per_beat(spec, rate, room.bulbs, groups, self._energy) > budget:
+                return False
+        return True
+
     def _playable(self, spec: LookSpec, kind: str) -> bool:
         """Every room in the show can play this grouping kind, and together they fit the air."""
         if not all(grouping_options(r.layout, r.bulbs, spec, kind) for r in self.rooms.values()):
@@ -679,6 +730,8 @@ class Director:
         return at_once <= HOUSE_SLOTS
 
     def _new_cue(self, beat: BeatInfo) -> LookCue:
+        if (replay := self._replay_cue(beat)) is not None:
+            return replay
         section_looks = LOOKS[self.section]
         specs = [s for s in section_looks if s.rhythm not in self._recent] or section_looks
         fallback = (
@@ -692,12 +745,7 @@ class Director:
         kind = self._rng.choice([g for g in spec.groupings if self._playable(spec, g)] or ["all"])
 
         def fits(rate: str) -> bool:
-            for room in self.rooms.values() or [RoomInfo(Layout.build(default_layout(1)), 1, beat.budget_per_s)]:
-                budget = room.budget_per_s * beat.interval / 1e6 * 0.85
-                groups = room.bulbs if kind == "solo" else TYPICAL_GROUPS.get(kind, -(-room.bulbs // 2))
-                if frames_per_beat(spec, rate, room.bulbs, groups, self._energy) > budget:
-                    return False
-            return True
+            return self._fits(spec, kind, rate, beat)
 
         rate = next((r for r in spec.rates if fits(r)), spec.rates[-1])
         while not fits(rate) and rate != "bar":
@@ -817,6 +865,10 @@ class Choreographer:
 
     # ----------------------------------------------------------- inputs
 
+    def set_track(self, track: object) -> None:
+        """The song playing (its sections repeat their patterns within the song)."""
+        self.director.set_track(track)
+
     def reset(self) -> None:
         """New song or seek: start the story over."""
         self.director.reset()
@@ -825,6 +877,7 @@ class Choreographer:
     def _room_reset(self) -> None:
         self.look: Look | None = None
         self._look_id: int | None = None
+        self._look_seed = 0
         self._next: Look | None = None
         self._next_id: int | None = None
         self._level: list[int | None] = [None] * self.bulbs
@@ -956,6 +1009,7 @@ class Choreographer:
         else:
             self.look = self._look_from(cue.look)
         self._look_id = cue.look.id
+        self._look_seed = cue.look.seed
         self._next = None
         self._next_id = None
         # Recolor just ahead of the first hit (bulbs are near their floor
@@ -1063,7 +1117,7 @@ class Choreographer:
             hits = 2 if self._energy > 0.7 else 1
             choices = [b for b in range(self.bulbs) if b not in self._last_sparkle] or list(range(self.bulbs))
             # Seeded by the look and the event, so every room on a shared show picks alike.
-            rng = random.Random(hash((self._look_id, e)))
+            rng = random.Random(hash((self._look_seed, e)))
             picked = rng.sample(choices, min(hits, len(choices)))
             for bulb in picked:
                 self._hit(bulb, ts, gap, out)

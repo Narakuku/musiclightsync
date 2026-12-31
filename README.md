@@ -42,6 +42,7 @@ Rooms work together:
     - a center bulb against the rest.
   - **Rhythms:** unison, call and response, canon (groups take turns), hold and play (one group holds while the others hit), chase, comet, bounce, sparkle, wave, swell, spotlight, build-up (2, then 3, 4, 5 bulbs join) and impact.
   - **Look changes** happen every 1–4 bars, always on a bar line, never the same look twice in a row.
+  - **Sections repeat within a song.** The second drop, build or breakdown of a song plays the same color pair and the same looks, in the same order, as the first one did (unless that would repeat the look or pair just played). A new song starts with fresh patterns.
   - **Two-color rule:** one color pair per section (a single tone in a build); the pair changes between sections and leans toward the album art's hues. Moods:
     - moody: deep blue, purple, violet;
     - euphoric: cyan, magenta, green;
